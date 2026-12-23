@@ -21,7 +21,12 @@ from .utils import (
     path_stem,
     resolve_output_video_path,
 )
-from .visualization import AnnotationRenderer, GalleryTrackView, TrackRenderInfo
+from .visualization import (
+    AnnotationRenderer,
+    AnnotationStyle,
+    GalleryTrackView,
+    TrackRenderInfo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,7 @@ class DemoSettings:
     match_threshold: Optional[float] = None
     gallery_dedup_threshold: Optional[float] = None
     show_keypoints: bool = False
+    annotation_scale: float = 1.0
     display: bool = False
     max_frames: Optional[int] = None
 
@@ -65,6 +71,7 @@ class DemoSettings:
             "match_threshold": self.match_threshold,
             "gallery_dedup_threshold": self.gallery_dedup_threshold,
             "show_keypoints": bool(self.show_keypoints),
+            "annotation_scale": float(self.annotation_scale),
             "display": bool(self.display),
         }
 
@@ -232,7 +239,10 @@ class GalleryBuilder:
         self.preprocessor = preprocessor
         self.tracker = tracker
         self.settings = settings
-        self.renderer = AnnotationRenderer(show_keypoints=settings.show_keypoints)
+        self.renderer = AnnotationRenderer(
+            show_keypoints=settings.show_keypoints,
+            style=AnnotationStyle(scale_multiplier=settings.annotation_scale),
+        )
 
     @staticmethod
     def _tracks_overlap_in_time(identity: GalleryIdentity, track: Track) -> bool:
@@ -702,7 +712,10 @@ class ProbeProcessor:
         self.tracker = tracker
         self.matcher = matcher
         self.settings = settings
-        self.renderer = AnnotationRenderer(show_keypoints=settings.show_keypoints)
+        self.renderer = AnnotationRenderer(
+            show_keypoints=settings.show_keypoints,
+            style=AnnotationStyle(scale_multiplier=settings.annotation_scale),
+        )
 
     def _collecting_message(self, info: SequenceBuildInfo) -> str:
         if info.num_frames < self.settings.min_track_frames:

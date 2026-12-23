@@ -153,6 +153,10 @@ def build_parser() -> argparse.ArgumentParser:
     output_group = parser.add_argument_group("Output and debugging")
     output_group.add_argument("--display", action="store_true", help="Show annotated frames in a window while processing.")
     output_group.add_argument("--show-keypoints", action="store_true", help="Draw COCO-17 skeletons on the annotated video.")
+    output_group.add_argument(
+        "--annotation-scale", type=float, default=1.0,
+        help="Multiplier for all resolution-adaptive annotation sizes (fonts, boxes, panels).",
+    )
     output_group.add_argument("--max-frames", type=int, default=None, help="Optional probe frame limit for quick tests.")
     output_group.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     output_group.add_argument("--debug", action="store_true", help="Print full traceback on errors.")
@@ -196,6 +200,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--match-threshold must be positive (distance threshold)")
     if args.max_frames is not None and args.max_frames < 1:
         raise ValueError("--max-frames must be >= 1")
+    if not 0.5 <= args.annotation_scale <= 2.5:
+        raise ValueError("--annotation-scale must be between 0.5 and 2.5")
 
 
 def _default_checkpoint_path():
@@ -266,6 +272,7 @@ def run(args: argparse.Namespace) -> int:
         match_threshold=args.match_threshold,
         gallery_dedup_threshold=args.gallery_dedup_threshold,
         show_keypoints=args.show_keypoints,
+        annotation_scale=args.annotation_scale,
         display=args.display,
         max_frames=args.max_frames,
     )

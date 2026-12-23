@@ -142,6 +142,11 @@ The demo saves **two** annotated videos:
 - **Gallery video**: shows each gallery track with its assigned
   `Gallery ID N: <name>` and a separate `gallery track <id>` label. Rejected or
   insufficient tracks are marked as such.
+- Annotations are resolution-adaptive (font size, box thickness, label cards,
+  panel dimensions and spacing scale with the frame's short side) and use
+  bold duplex fonts, dark semi-transparent cards with colored accents, and
+  collision-avoiding label placement. Use `--annotation-scale` to tune all
+  visualization sizes together.
 - **Probe video**: shows each probe track's persistent tracker ID
   (`probe track <id>`) and, once reliable, the matched
   `Gallery ID N: <name>` with distance/score. A side panel lists the full
@@ -294,6 +299,7 @@ and frames, so a web/GUI front end can reuse them without the CLI.
 | `--gallery-dedup-threshold` | unset (disabled) | Optional gallery duplicate merge distance; `<= 0` also disables. Overlapping tracks are never merged. |
 | `--display` | off | Show annotated frames (press `q`/Esc). Falls back gracefully in headless environments. |
 | `--show-keypoints` | off | Draw skeletons. |
+| `--annotation-scale` | `1.0` | Multiplier for resolution-adaptive fonts, boxes, labels, and Top-K panel. |
 | `--output` | `output/demo_result.mp4` | Annotated probe video path or directory. |
 | `--gallery-output` | auto (`<probe_stem>_gallery.mp4`) | Annotated gallery video path, or directory for multiple gallery sources. |
 | `--json` | auto (`<probe_stem>_summary.json`) | Summary JSON path. |
