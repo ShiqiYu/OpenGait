@@ -1,0 +1,16 @@
+# Dependencies for the video-based SkeletonGait++ gait recognition demo (demo.py).
+# Install with: pip install -r requirements.txt
+# For GPU use, install the PyTorch build matching your CUDA version first; the
+# demo does not pin a CUDA-specific torch wheel.
+torch>=2.0
+torchvision>=0.15
+numpy>=1.23
+opencv-python>=4.8
+ultralytics>=8.3
+lap>=0.5.12
+einops>=0.7
+PyYAML>=6
+tensorboard>=2.13
+scipy>=1.10
+pillow>=9
+scikit-learn>=1.2

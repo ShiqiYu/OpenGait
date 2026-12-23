@@ -1,0 +1,326 @@
+{
+  "demo": "SkeletonGait++ video-based gait recognition",
+  "config": "/home/abolfazl/Documents/OpenGait/configs/skeletongait/skeletongait++_GREW.yaml",
+  "checkpoint": "/home/abolfazl/Documents/OpenGait/weights/SkeletonGaitPP-180000.pt",
+  "metric": "euc",
+  "top_k_requested": 3,
+  "top_k_effective": 3,
+  "match_threshold": null,
+  "gallery": {
+    "sources": [
+      "gallery.mp4"
+    ],
+    "num_identities": 4,
+    "identities": [
+      {
+        "identity_id": 1,
+        "name": "gallery-track1",
+        "source": "gallery.mp4",
+        "track_id": 1,
+        "num_frames": 235,
+        "valid_pose_frames": 235,
+        "valid_silhouette_frames": 235,
+        "aliases": []
+      },
+      {
+        "identity_id": 2,
+        "name": "gallery-track2",
+        "source": "gallery.mp4",
+        "track_id": 2,
+        "num_frames": 235,
+        "valid_pose_frames": 235,
+        "valid_silhouette_frames": 235,
+        "aliases": []
+      },
+      {
+        "identity_id": 3,
+        "name": "gallery-track3",
+        "source": "gallery.mp4",
+        "track_id": 3,
+        "num_frames": 235,
+        "valid_pose_frames": 235,
+        "valid_silhouette_frames": 235,
+        "aliases": []
+      },
+      {
+        "identity_id": 4,
+        "name": "gallery-track4",
+        "source": "gallery.mp4",
+        "track_id": 4,
+        "num_frames": 235,
+        "valid_pose_frames": 235,
+        "valid_silhouette_frames": 235,
+        "aliases": []
+      }
+    ],
+    "rejected_tracks": [],
+    "videos": [
+      {
+        "path": "gallery.mp4",
+        "fps": 30.0,
+        "width": 1080,
+        "height": 1920,
+        "processed_frames": 235,
+        "tracks_total": 4,
+        "identities": [
+          {
+            "identity_id": 1,
+            "name": "gallery-track1",
+            "source": "gallery.mp4",
+            "track_id": 1,
+            "num_frames": 235,
+            "valid_pose_frames": 235,
+            "valid_silhouette_frames": 235
+          },
+          {
+            "identity_id": 2,
+            "name": "gallery-track2",
+            "source": "gallery.mp4",
+            "track_id": 2,
+            "num_frames": 235,
+            "valid_pose_frames": 235,
+            "valid_silhouette_frames": 235
+          },
+          {
+            "identity_id": 3,
+            "name": "gallery-track3",
+            "source": "gallery.mp4",
+            "track_id": 3,
+            "num_frames": 235,
+            "valid_pose_frames": 235,
+            "valid_silhouette_frames": 235
+          },
+          {
+            "identity_id": 4,
+            "name": "gallery-track4",
+            "source": "gallery.mp4",
+            "track_id": 4,
+            "num_frames": 235,
+            "valid_pose_frames": 235,
+            "valid_silhouette_frames": 235
+          }
+        ],
+        "rejected_tracks": [],
+        "annotated_video": "/home/abolfazl/Documents/OpenGait/output/probe2_result_gallery.mp4"
+      }
+    ],
+    "annotated_videos": [
+      "/home/abolfazl/Documents/OpenGait/output/probe2_result_gallery.mp4"
+    ]
+  },
+  "probe": {
+    "path": "probe2.mp4",
+    "fps": 30.0,
+    "width": 1080,
+    "height": 1920,
+    "frames_processed": 257,
+    "duration_seconds": 75.801,
+    "tracks": [
+      {
+        "track_id": 1,
+        "status": "reliable",
+        "reliable": true,
+        "matched": true,
+        "first_frame": 0,
+        "last_frame": 256,
+        "num_frames": 257,
+        "num_observations": 257,
+        "valid_pose_frames": 257,
+        "valid_silhouette_frames": 257,
+        "frames_used": 205,
+        "best_match": "gallery-track3",
+        "best_distance": 0.5484759211540222,
+        "best_score": 0.6457962867480281,
+        "top_k": [
+          {
+            "rank": 1,
+            "identity_id": 3,
+            "identity": "gallery-track3",
+            "distance": 0.5484759211540222,
+            "score": 0.6457962867480281,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 2,
+            "identity_id": 4,
+            "identity": "gallery-track4",
+            "distance": 0.5573415756225586,
+            "score": 0.6421198892094323,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 3,
+            "identity_id": 2,
+            "identity": "gallery-track2",
+            "distance": 0.5800298452377319,
+            "score": 0.6328994373201473,
+            "source": "gallery.mp4"
+          }
+        ],
+        "reason": null
+      },
+      {
+        "track_id": 2,
+        "status": "reliable",
+        "reliable": true,
+        "matched": true,
+        "first_frame": 0,
+        "last_frame": 256,
+        "num_frames": 257,
+        "num_observations": 257,
+        "valid_pose_frames": 257,
+        "valid_silhouette_frames": 257,
+        "frames_used": 205,
+        "best_match": "gallery-track4",
+        "best_distance": 0.3996118903160095,
+        "best_score": 0.7144837843398261,
+        "top_k": [
+          {
+            "rank": 1,
+            "identity_id": 4,
+            "identity": "gallery-track4",
+            "distance": 0.3996118903160095,
+            "score": 0.7144837843398261,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 2,
+            "identity_id": 2,
+            "identity": "gallery-track2",
+            "distance": 0.43229320645332336,
+            "score": 0.6981810676015301,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 3,
+            "identity_id": 1,
+            "identity": "gallery-track1",
+            "distance": 0.4436936676502228,
+            "score": 0.6926677192036278,
+            "source": "gallery.mp4"
+          }
+        ],
+        "reason": null
+      },
+      {
+        "track_id": 3,
+        "status": "reliable",
+        "reliable": true,
+        "matched": true,
+        "first_frame": 0,
+        "last_frame": 256,
+        "num_frames": 257,
+        "num_observations": 257,
+        "valid_pose_frames": 257,
+        "valid_silhouette_frames": 257,
+        "frames_used": 205,
+        "best_match": "gallery-track1",
+        "best_distance": 0.6190446615219116,
+        "best_score": 0.61764818708583,
+        "top_k": [
+          {
+            "rank": 1,
+            "identity_id": 1,
+            "identity": "gallery-track1",
+            "distance": 0.6190446615219116,
+            "score": 0.61764818708583,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 2,
+            "identity_id": 4,
+            "identity": "gallery-track4",
+            "distance": 0.8128622174263,
+            "score": 0.5516139011489184,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 3,
+            "identity_id": 3,
+            "identity": "gallery-track3",
+            "distance": 0.8267706632614136,
+            "score": 0.5474140898533242,
+            "source": "gallery.mp4"
+          }
+        ],
+        "reason": null
+      },
+      {
+        "track_id": 4,
+        "status": "reliable",
+        "reliable": true,
+        "matched": true,
+        "first_frame": 0,
+        "last_frame": 256,
+        "num_frames": 257,
+        "num_observations": 257,
+        "valid_pose_frames": 257,
+        "valid_silhouette_frames": 257,
+        "frames_used": 205,
+        "best_match": "gallery-track4",
+        "best_distance": 0.4716242551803589,
+        "best_score": 0.6795212816585727,
+        "top_k": [
+          {
+            "rank": 1,
+            "identity_id": 4,
+            "identity": "gallery-track4",
+            "distance": 0.4716242551803589,
+            "score": 0.6795212816585727,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 2,
+            "identity_id": 1,
+            "identity": "gallery-track1",
+            "distance": 0.49213412404060364,
+            "score": 0.6701810406239247,
+            "source": "gallery.mp4"
+          },
+          {
+            "rank": 3,
+            "identity_id": 2,
+            "identity": "gallery-track2",
+            "distance": 0.49438175559043884,
+            "score": 0.6691730518383465,
+            "source": "gallery.mp4"
+          }
+        ],
+        "reason": null
+      }
+    ]
+  },
+  "outputs": {
+    "annotated_video": "/home/abolfazl/Documents/OpenGait/output/probe2_result.mp4",
+    "annotated_probe_video": "/home/abolfazl/Documents/OpenGait/output/probe2_result.mp4",
+    "annotated_gallery_videos": [
+      "/home/abolfazl/Documents/OpenGait/output/probe2_result_gallery.mp4"
+    ],
+    "summary_json": "/home/abolfazl/Documents/OpenGait/output/probe2_result_summary.json"
+  },
+  "settings": {
+    "top_k": 3,
+    "min_track_frames": 16,
+    "min_valid_pose_frames": 8,
+    "min_valid_silhouette_frames": 8,
+    "min_keypoints": 6,
+    "max_internal_gap": 15,
+    "edge_trim_ratio": 0.1,
+    "max_embed_frames": 120,
+    "embed_interval": 10,
+    "score_smoothing": 0.5,
+    "embedding_history": 8,
+    "match_threshold": null,
+    "gallery_dedup_threshold": null,
+    "show_keypoints": false,
+    "display": false
+  },
+  "models": {
+    "pose_model": "/home/abolfazl/Documents/OpenGait/weights/yolo11x-pose.pt",
+    "segmentation_model": "/home/abolfazl/Documents/OpenGait/weights/yolo11x-seg.pt",
+    "torch_device": "cuda:0",
+    "yolo_device": 0,
+    "heatmap_config": "/home/abolfazl/Documents/OpenGait/configs/skeletongait/pretreatment_heatmap.yaml",
+    "tracker": "bytetrack.yaml"
+  }
+}
