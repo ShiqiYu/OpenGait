@@ -16,7 +16,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gait_demo.opengait_adapter import GREW_CHECKPOINT_URL, SUSTECH1K_CHECKPOINT_URL
-from gait_demo.utils import KNOWN_YOLO_WEIGHTS, download_file, setup_logging
+from gait_demo.utils import (
+    DEFAULT_PADDLESEG_MODEL,
+    DEFAULT_POSE_MODEL,
+    DEFAULT_YOLOX_MODEL,
+    download_file,
+    ensure_paddleseg_weight,
+    ensure_yolo_weight,
+    ensure_yolox_weight,
+    setup_logging,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +37,6 @@ PRESET_DEFAULT_CHECKPOINTS = {
     "grew": REPO_ROOT / "weights" / "SkeletonGaitPP-180000.pt",
     "sustech1k": REPO_ROOT / "weights" / "SkeletonGaitPP_30_DA-50000.pt",
 }
-DEFAULT_POSE = REPO_ROOT / "weights" / "yolo11x-pose.pt"
-DEFAULT_SEG = REPO_ROOT / "weights" / "yolo11x-seg.pt"
-
-
 def _resolve(value: str | Path) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -66,10 +71,14 @@ def main() -> int:
             "weights/SkeletonGaitPP_30_DA-50000.pt for sustech1k)."
         ),
     )
-    parser.add_argument("--pose-model", default=str(DEFAULT_POSE), help="YOLO pose weights destination.")
-    parser.add_argument("--seg-model", default=str(DEFAULT_SEG), help="YOLO segmentation weights destination.")
+    parser.add_argument("--det-model", default=str(DEFAULT_YOLOX_MODEL), help="YOLOX ONNX weights destination.")
+    parser.add_argument("--pose-model", default=str(DEFAULT_POSE_MODEL), help="YOLO11 pose weights destination.")
+    parser.add_argument("--seg-model", default=str(DEFAULT_PADDLESEG_MODEL), help="PaddleSeg PP-HumanSegV2-Lite model.pdparams destination.")
     parser.add_argument("--skip-checkpoint", action="store_true", help="Do not download the SkeletonGait++ checkpoint.")
-    parser.add_argument("--skip-yolo", action="store_true", help="Do not download YOLO weights.")
+    parser.add_argument("--skip-yolo", action="store_true", help="Do not download any YOLOX/YOLO11/PaddleSeg weights.")
+    parser.add_argument("--skip-det", action="store_true", help="Do not download the YOLOX detector.")
+    parser.add_argument("--skip-pose", action="store_true", help="Do not download the YOLO11 pose model.")
+    parser.add_argument("--skip-seg", action="store_true", help="Do not download the PaddleSeg model.")
     parser.add_argument("--force", action="store_true", help="Re-download files even if they already exist.")
     args = parser.parse_args()
     setup_logging("INFO")
@@ -81,6 +90,7 @@ def main() -> int:
             else PRESET_DEFAULT_CHECKPOINTS[args.preset]
         )
         checkpoint_path = _resolve(checkpoint_destination)
+        det_path = _resolve(args.det_model)
         pose_path = _resolve(args.pose_model)
         seg_path = _resolve(args.seg_model)
 
@@ -88,22 +98,22 @@ def main() -> int:
             _download_named(checkpoint_path, PRESET_URLS[args.preset], args.force)
 
         if not args.skip_yolo:
-            for label, path in (("pose", pose_path), ("seg", seg_path)):
-                url = KNOWN_YOLO_WEIGHTS.get(path.name)
-                if url is None:
-                    raise ValueError(
-                        f"Unknown YOLO weight name for {label} model: {path.name}. "
-                        f"Known names: {', '.join(sorted(KNOWN_YOLO_WEIGHTS))}"
-                    )
-                _download_named(path, url, args.force)
+            if not args.skip_det:
+                ensure_yolox_weight(det_path, weights_dir=det_path.parent, auto_download=True)
+            if not args.skip_pose:
+                ensure_yolo_weight(pose_path, weights_dir=pose_path.parent, auto_download=True)
+            if not args.skip_seg:
+                ensure_paddleseg_weight(seg_path, weights_dir=seg_path.parent, auto_download=True)
 
         logger.info("All requested demo assets are available:")
-        if checkpoint_path.is_file():
-            logger.info("  checkpoint: %s", checkpoint_path)
-        if pose_path.is_file():
-            logger.info("  pose model: %s", pose_path)
-        if seg_path.is_file():
-            logger.info("  seg model:  %s", seg_path)
+        for label, path in (
+            ("checkpoint", checkpoint_path),
+            ("detector", det_path),
+            ("pose model", pose_path),
+            ("seg model", seg_path),
+        ):
+            if path.is_file():
+                logger.info("  %-11s %s", label + ":", path)
         return 0
     except Exception as exc:
         logger.error("Asset download failed: %s", exc)

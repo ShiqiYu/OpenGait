@@ -14,11 +14,13 @@ import cv2
 import numpy as np
 
 from .detection import Track, VideoPersonTracker, VideoTracks
+from .gallery_topk import VideoTopKGalleryCollector, write_gallery_index
 from .matching import GalleryIdentity, GaitMatcher, MatchResult
 from .preprocessing import GaitSequencePreprocessor, SequenceBuildInfo
 from .utils import (
     open_video_writer,
     path_stem,
+    resize_frame,
     resolve_output_video_path,
 )
 from .visualization import (
@@ -38,6 +40,7 @@ VIDEO_EXTENSIONS = {
 @dataclass
 class DemoSettings:
     top_k: int = 3
+    person_top_k: int = 5
     min_track_frames: int = 16
     min_valid_pose_frames: int = 8
     min_valid_silhouette_frames: int = 8
@@ -54,10 +57,13 @@ class DemoSettings:
     annotation_scale: float = 1.0
     display: bool = False
     max_frames: Optional[int] = None
+    frame_stride: int = 1
+    resize: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "top_k": int(self.top_k),
+            "person_top_k": int(self.person_top_k),
             "min_track_frames": int(self.min_track_frames),
             "min_valid_pose_frames": int(self.min_valid_pose_frames),
             "min_valid_silhouette_frames": int(self.min_valid_silhouette_frames),
@@ -73,7 +79,29 @@ class DemoSettings:
             "show_keypoints": bool(self.show_keypoints),
             "annotation_scale": float(self.annotation_scale),
             "display": bool(self.display),
+            "frame_stride": int(self.frame_stride),
+            "resize": self.resize,
         }
+
+
+def resolve_top_k_gallery_dir(
+    arg: Optional[str | Path], default_output_video: Path
+) -> Path:
+    """Resolve the per-person Top-K gallery root directory.
+
+    Defaults to ``<output_video_stem>_gallery_topk`` next to the annotated probe
+    video so gallery and probe Top-K entries live under one manifest.
+    """
+    if arg is None:
+        path = default_output_video.with_name(
+            default_output_video.stem + "_gallery_topk"
+        )
+    else:
+        path = Path(arg).expanduser()
+        if not path.is_absolute():
+            path = (Path.cwd() / path).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def trim_sequence_edges(sequence: np.ndarray, ratio: float) -> np.ndarray:
@@ -223,6 +251,8 @@ class GalleryBuildResult:
     identities: List[GalleryIdentity]
     rejected: List[Dict[str, Any]] = field(default_factory=list)
     videos: List[Dict[str, Any]] = field(default_factory=list)
+    top_k_gallery_dir: Optional[str] = None
+    top_k_persons: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class GalleryBuilder:
@@ -297,6 +327,7 @@ class GalleryBuilder:
                 ok, frame = capture.read()
                 if not ok or frame is None:
                     break
+                frame = resize_frame(frame, self.settings.resize)
                 if frame.ndim == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
                 frame_height, frame_width = frame.shape[:2]
@@ -420,6 +451,7 @@ class GalleryBuilder:
         auto_expand: bool = True,
         gallery_output: Optional[str | Path] = None,
         probe_output: Optional[str | Path] = None,
+        top_k_gallery_dir: Optional[str | Path] = None,
     ) -> GalleryBuildResult:
         sources = (
             expand_video_sources(gallery_paths)
@@ -429,6 +461,17 @@ class GalleryBuilder:
         gallery_output_paths = resolve_gallery_video_paths(
             sources, gallery_output, probe_output
         )
+        if top_k_gallery_dir is None:
+            anchor = (
+                Path(probe_output).expanduser()
+                if probe_output is not None
+                else gallery_output_paths[0]
+            )
+            top_k_root = resolve_top_k_gallery_dir(None, anchor)
+        else:
+            top_k_root = resolve_top_k_gallery_dir(top_k_gallery_dir, gallery_output_paths[0])
+        top_k_persons: List[Dict[str, Any]] = []
+        next_person_index = 1
         identities: List[GalleryIdentity] = []
         rejected: List[Dict[str, Any]] = []
         video_records: List[Dict[str, Any]] = []
@@ -437,8 +480,20 @@ class GalleryBuilder:
 
         for video_index, source_path in enumerate(sources, start=1):
             logger.info("Processing gallery video %d/%d: %s", video_index, len(sources), source_path)
+            collector = VideoTopKGalleryCollector(
+                source_path=source_path,
+                source_index=video_index,
+                gallery_root=top_k_root,
+                top_k=self.settings.person_top_k,
+                person_index_start=next_person_index,
+            )
             video_tracks = self.tracker.process_video(
-                source_path, reset=True, progress_label=f"gallery:{source_path.name}"
+                source_path,
+                reset=True,
+                progress_label=f"gallery:{source_path.name}",
+                frame_stride=self.settings.frame_stride,
+                resize=self.settings.resize,
+                on_frame=collector,
             )
             video_record: Dict[str, Any] = {
                 "path": str(source_path),
@@ -606,6 +661,32 @@ class GalleryBuilder:
                 num_identities=len(identities),
             )
             video_record["annotated_video"] = str(annotated_path)
+
+            track_status: Dict[int, Dict[str, Any]] = {}
+            for track_id in video_tracks.tracks:
+                identity = track_to_identity.get(int(track_id))
+                if identity is not None:
+                    track_status[int(track_id)] = {
+                        "enrolled": True,
+                        "identity_id": identity.identity_id,
+                        "identity_name": identity.name,
+                        "status": "identity",
+                        "reason": None,
+                    }
+                else:
+                    track_status[int(track_id)] = {
+                        "enrolled": False,
+                        "identity_id": None,
+                        "identity_name": None,
+                        "status": "rejected",
+                        "reason": rejection_reasons.get(int(track_id)),
+                    }
+            persons, next_person_index = collector.finalize(track_status)
+            top_k_persons.extend(persons)
+            video_record["top_k_gallery"] = {
+                "directory": str(top_k_root),
+                "persons": [person["directory"] for person in persons],
+            }
             video_records.append(video_record)
 
         if not identities:
@@ -624,6 +705,8 @@ class GalleryBuilder:
             identities=identities,
             rejected=rejected,
             videos=video_records,
+            top_k_gallery_dir=str(top_k_root),
+            top_k_persons=top_k_persons,
         )
 
 
@@ -694,6 +777,8 @@ class ProbeOutcome:
     frames_processed: int
     tracks: List[ProbeTrackSummary]
     duration_seconds: float
+    top_k_gallery_dir: Optional[str] = None
+    top_k_persons: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class ProbeProcessor:
@@ -1001,6 +1086,7 @@ class ProbeProcessor:
                     break
                 if frames_limit is not None and frame_index >= int(frames_limit):
                     break
+                frame = resize_frame(frame, settings.resize)
                 if frame.ndim == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
                 frame_height, frame_width = frame.shape[:2]
@@ -1090,6 +1176,8 @@ class ProbeProcessor:
         probe_path: str | Path,
         output_video: str | Path,
         progress_label: Optional[str] = None,
+        top_k_gallery_dir: Optional[str | Path] = None,
+        person_index_start: int = 1,
     ) -> ProbeOutcome:
         start_time = time.time()
         settings = self.settings
@@ -1097,6 +1185,14 @@ class ProbeProcessor:
         if not probe_path.is_file():
             raise FileNotFoundError(f"Probe video not found: {probe_path}")
         output_path = self._resolve_output_video_path(output_video, probe_path)
+        top_k_root = resolve_top_k_gallery_dir(top_k_gallery_dir, output_path)
+        collector = VideoTopKGalleryCollector(
+            source_path=probe_path,
+            source_index=0,
+            gallery_root=top_k_root,
+            top_k=settings.person_top_k,
+            person_index_start=person_index_start,
+        )
 
         self.tracker.reset_tracking()
         capture = cv2.VideoCapture(str(probe_path))
@@ -1114,6 +1210,7 @@ class ProbeProcessor:
 
         states: Dict[int, ProbeTrackState] = {}
         frame_index = 0
+        frame_stride = max(1, int(settings.frame_stride))
         log_interval = max(1, total_frames // 10) if total_frames > 0 else 100
 
         try:
@@ -1123,22 +1220,26 @@ class ProbeProcessor:
                     break
                 if settings.max_frames is not None and frame_index >= int(settings.max_frames):
                     break
+                frame = resize_frame(frame, settings.resize)
                 if frame.ndim == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                if width <= 0 or height <= 0:
+                if frame_index == 0 or width <= 0 or height <= 0:
                     height, width = frame.shape[:2]
 
-                detections = self.tracker.detect_frame(frame, frame_index)
-                for track_id, observation in detections:
-                    state = states.get(track_id)
-                    if state is None:
-                        state = ProbeTrackState(
-                            track_id=track_id,
-                            track=Track(track_id=track_id, source=str(probe_path)),
-                        )
-                        states[track_id] = state
-                    state.track.add_observation(observation)
-                    self._update_state(state, frame_index)
+                detections: List[Tuple[int, Any]] = []
+                if frame_index % frame_stride == 0:
+                    detections = self.tracker.detect_frame(frame, frame_index)
+                    collector(frame_index, frame, detections)
+                    for track_id, observation in detections:
+                        state = states.get(track_id)
+                        if state is None:
+                            state = ProbeTrackState(
+                                track_id=track_id,
+                                track=Track(track_id=track_id, source=str(probe_path)),
+                            )
+                            states[track_id] = state
+                        state.track.add_observation(observation)
+                        self._update_state(state, frame_index)
 
                 frame_index += 1
                 if frame_index % log_interval == 0:
@@ -1165,6 +1266,18 @@ class ProbeProcessor:
         summaries: List[ProbeTrackSummary] = []
         for track_id in sorted(states.keys()):
             summaries.append(self._finalize_state(states[track_id]))
+
+        track_status: Dict[int, Dict[str, Any]] = {}
+        for summary in summaries:
+            track_status[int(summary.track_id)] = {
+                "enrolled": False,
+                "identity_id": None,
+                "identity_name": summary.best_match,
+                "status": summary.status,
+                "reason": summary.reason,
+                "matched": bool(summary.matched),
+            }
+        top_k_persons, _ = collector.finalize(track_status)
 
         stop_requested = self._render_final_probe_video(
             probe_path,
@@ -1196,6 +1309,8 @@ class ProbeProcessor:
             frames_processed=frame_index,
             tracks=summaries,
             duration_seconds=duration,
+            top_k_gallery_dir=str(top_k_root),
+            top_k_persons=top_k_persons,
         )
 
 
@@ -1234,6 +1349,7 @@ def write_summary_json(
         "metric": matcher.metric,
         "top_k_requested": int(settings.top_k),
         "top_k_effective": int(matcher.effective_top_k),
+        "person_top_k": int(settings.person_top_k),
         "match_threshold": settings.match_threshold,
         "gallery": {
             "sources": gallery_result.sources,
@@ -1241,6 +1357,7 @@ def write_summary_json(
             "identities": [identity.to_dict() for identity in gallery_result.identities],
             "rejected_tracks": gallery_result.rejected,
             "videos": gallery_result.videos,
+            "top_k_persons": gallery_result.top_k_persons,
             "annotated_videos": [
                 video["annotated_video"]
                 for video in gallery_result.videos
@@ -1255,6 +1372,7 @@ def write_summary_json(
             "frames_processed": outcome.frames_processed,
             "duration_seconds": round(outcome.duration_seconds, 3),
             "tracks": [track.to_dict() for track in outcome.tracks],
+            "top_k_persons": outcome.top_k_persons,
         },
         "outputs": {
             "annotated_video": str(outcome.video_path),
@@ -1264,6 +1382,12 @@ def write_summary_json(
                 for video in gallery_result.videos
                 if video.get("annotated_video")
             ],
+            "per_person_top_k_gallery_dir": outcome.top_k_gallery_dir,
+            "per_person_top_k_manifest": (
+                str(Path(outcome.top_k_gallery_dir) / "manifest.json")
+                if outcome.top_k_gallery_dir
+                else None
+            ),
             "summary_json": str(path),
         },
         "settings": settings.to_dict(),

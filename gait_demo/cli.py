@@ -18,11 +18,21 @@ from .pipeline import (
     DemoSettings,
     GalleryBuilder,
     ProbeProcessor,
+    resolve_top_k_gallery_dir,
     resolve_output_json_path,
     write_summary_json,
 )
+from .gallery_topk import write_gallery_index
 from .preprocessing import GaitSequencePreprocessor
-from .utils import resolve_repo_path, setup_logging
+from .utils import (
+    DEFAULT_PADDLESEG_MODEL,
+    DEFAULT_POSE_MODEL,
+    DEFAULT_YOLOX_MODEL,
+    normalize_resize_spec,
+    resolve_repo_path,
+    resolve_output_video_path,
+    setup_logging,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +60,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of Top-K gallery identities to show for each probe track.",
     )
     parser.add_argument(
+        "--person-top-k", "--person_top_k", dest="person_top_k", type=int, default=5,
+        help=(
+            "K for the per-person Top-K frame gallery. Each tracked person gets "
+            "its own gallery entry containing only its K highest-ranked frames."
+        ),
+    )
+    parser.add_argument(
+        "--gallery-top-k-dir", "--gallery_top_k_dir", dest="gallery_top_k_dir", default=None,
+        help=(
+            "Directory for the per-person Top-K frame gallery. Default: alongside "
+            "--output as <probe_output_stem>_gallery_topk/."
+        ),
+    )
+    parser.add_argument(
         "--config",
         default=None,
         help=(
-            "SkeletonGait++ YAML config (must use model_cfg.model: SkeletonGaitPP). "
+            "Gait model YAML config (SkeletonGaitPP or DeepGaitV2/SkeletonGait). "
             "Default: auto-selected from the checkpoint architecture "
-            "(e.g. skeletongait++_GREW.yaml for SkeletonGaitPP-180000.pt)."
+            "(e.g. skeletongait_GREW.yaml for the GREW SkeletonGait checkpoint, "
+            "skeletongait++_SUSTech1K.yaml for the SUSTech1K SkeletonGait++ checkpoint)."
         ),
     )
     parser.add_argument(
         "--checkpoint",
         default=None,
         help=(
-            "SkeletonGait++ pretrained checkpoint matching the config. "
+            "Pretrained gait checkpoint matching the config. "
             "Default: weights/SkeletonGaitPP-180000.pt if present, otherwise "
             "weights/SkeletonGaitPP_30_DA-50000.pt."
         ),
@@ -88,16 +113,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     model_group = parser.add_argument_group("Models and device")
-    model_group.add_argument("--device", default="auto", help="Inference device: auto, cuda:0, cpu.")
+    model_group.add_argument(
+        "--device", default="cpu",
+        help="Inference device. This pipeline is CPU-only; 'auto'/'cuda' are ignored with a warning.",
+    )
+    model_group.add_argument(
+        "--det-model",
+        default=str(DEFAULT_YOLOX_MODEL),
+        help="YOLOX ONNX person detector (COCO class 0).",
+    )
     model_group.add_argument(
         "--pose-model",
-        default=str(REPO_ROOT / "weights" / "yolo11x-pose.pt"),
-        help="YOLO pose model used for detection/keypoints/tracking.",
+        default=str(DEFAULT_POSE_MODEL),
+        help="YOLO11 Pose model used for body landmarks.",
     )
     model_group.add_argument(
         "--seg-model",
-        default=str(REPO_ROOT / "weights" / "yolo11x-seg.pt"),
-        help="YOLO segmentation model used for silhouettes.",
+        default=str(DEFAULT_PADDLESEG_MODEL),
+        help="PaddleSeg PP-HumanSegV2-Lite checkpoint (model.pdparams) for silhouettes.",
     )
     model_group.add_argument(
         "--no-segmentation", "--disable-segmentation",
@@ -117,14 +150,19 @@ def build_parser() -> argparse.ArgumentParser:
     model_group.add_argument("--heatmap-config", default=None, help="Optional pose heatmap preprocessing YAML override.")
 
     detect_group = parser.add_argument_group("Detection, pose, tracking")
+    detect_group.add_argument("--det-conf", type=float, default=0.25, help="YOLOX person detection confidence threshold.")
+    detect_group.add_argument("--det-iou", type=float, default=0.45, help="YOLOX NMS IoU threshold.")
     detect_group.add_argument("--pose-conf", type=float, default=0.25, help="Pose detection confidence threshold.")
-    detect_group.add_argument("--seg-conf", type=float, default=0.25, help="Segmentation confidence threshold.")
+    detect_group.add_argument("--seg-conf", type=float, default=0.5, help="PaddleSeg foreground probability threshold.")
     detect_group.add_argument("--pose-iou", type=float, default=0.5, help="Pose NMS IoU threshold.")
-    detect_group.add_argument("--seg-iou", type=float, default=0.5, help="Segmentation NMS IoU threshold.")
+    detect_group.add_argument("--seg-iou", type=float, default=0.5, help="Deprecated; ignored (PaddleSeg uses --seg-conf).")
     detect_group.add_argument("--tracker", default="bytetrack.yaml", help="Ultralytics tracker config (e.g. bytetrack.yaml, botsort.yaml).")
     detect_group.add_argument("--imgsz", type=int, default=640, help="YOLO inference image size.")
-    detect_group.add_argument("--mask-match-iou", type=float, default=0.3, help="Pose-to-mask matching IoU threshold.")
+    detect_group.add_argument("--mask-match-iou", type=float, default=0.3, help="Pose-to-tracked-box matching IoU threshold.")
     detect_group.add_argument("--min-person-height", type=int, default=24, help="Ignore person boxes shorter than this (pixels).")
+    detect_group.add_argument("--frame-stride", type=int, default=1, help="Run detection every Nth frame (1 = every frame).")
+    detect_group.add_argument("--resize", default=None, help="Optional frame resize: max side (e.g. 640) or WxH (e.g. 960x540).")
+    detect_group.add_argument("--num-threads", type=int, default=0, help="CPU thread count for torch/onnxruntime/paddle (0 = auto).")
 
     seq_group = parser.add_argument_group("Gait sequence and reliability")
     seq_group.add_argument("--min-track-frames", type=int, default=16, help="Minimum sequence span (frames) before embedding.")
@@ -166,6 +204,14 @@ def build_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> None:
     if args.top_k < 1:
         raise ValueError("--top_k must be >= 1")
+    if args.person_top_k < 1:
+        raise ValueError("--person-top-k must be >= 1")
+    if args.frame_stride < 1:
+        raise ValueError("--frame-stride must be >= 1")
+    if args.num_threads < 0:
+        raise ValueError("--num-threads must be >= 0")
+    # Validate the resize spec early so bad values fail before model loading.
+    normalize_resize_spec(args.resize)
     if args.min_track_frames < 1:
         raise ValueError("--min-track-frames must be >= 1")
     if args.min_valid_pose_frames < 1:
@@ -190,7 +236,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--score-smoothing must be in (0, 1]")
     if args.max_gap < 0:
         raise ValueError("--max-gap must be >= 0")
-    for name in ("pose_conf", "seg_conf", "pose_iou", "seg_iou", "mask_match_iou"):
+    for name in (
+        "det_conf", "det_iou", "pose_conf", "seg_conf", "pose_iou",
+        "seg_iou", "mask_match_iou",
+    ):
         value = getattr(args, name)
         if not 0.0 <= value <= 1.0:
             raise ValueError(f"--{name.replace('_', '-')} must be in [0, 1]")
@@ -226,7 +275,7 @@ def run(args: argparse.Namespace) -> int:
         resolve_repo_path(args.heatmap_config) if args.heatmap_config else None
     )
 
-    logger.info("Loading SkeletonGait++ model and preprocessing...")
+    logger.info("Loading gait model and preprocessing...")
     inference = SkeletonGaitPPInference(
         config_path=config_path,
         checkpoint_path=checkpoint_path,
@@ -236,17 +285,20 @@ def run(args: argparse.Namespace) -> int:
     preprocessor = GaitSequencePreprocessor(
         evaluator_transform=inference.transform,
         heatmap_config_path=heatmap_config,
+        input_channels=inference.input_channels,
     )
 
-    logger.info("Loading YOLO pose/segmentation models...")
+    logger.info("Loading YOLOX detector, YOLO11 Pose and PaddleSeg models (CPU)...")
     tracker = VideoPersonTracker(
+        det_model_path=args.det_model,
         pose_model_path=args.pose_model,
         seg_model_path=None if args.no_segmentation else args.seg_model,
         device=args.device,
+        det_conf=args.det_conf,
+        det_iou=args.det_iou,
         pose_conf=args.pose_conf,
         pose_iou=args.pose_iou,
         seg_conf=args.seg_conf,
-        seg_iou=args.seg_iou,
         tracker_cfg=args.tracker,
         imgsz=args.imgsz,
         weights_dir=args.weights_dir,
@@ -255,10 +307,12 @@ def run(args: argparse.Namespace) -> int:
         min_person_height=args.min_person_height,
         mask_match_iou=args.mask_match_iou,
         silhouette_size=preprocessor.silhouette_size,
+        num_threads=args.num_threads,
     )
 
     settings = DemoSettings(
         top_k=args.top_k,
+        person_top_k=args.person_top_k,
         min_track_frames=args.min_track_frames,
         min_valid_pose_frames=args.min_valid_pose_frames,
         min_valid_silhouette_frames=args.min_valid_silhouette_frames,
@@ -275,15 +329,20 @@ def run(args: argparse.Namespace) -> int:
         annotation_scale=args.annotation_scale,
         display=args.display,
         max_frames=args.max_frames,
+        frame_stride=args.frame_stride,
+        resize=normalize_resize_spec(args.resize),
     )
 
     logger.info("========== Gallery enrollment ==========")
+    probe_output_path = resolve_output_video_path(args.output, args.probe)
+    top_k_dir = resolve_top_k_gallery_dir(args.gallery_top_k_dir, probe_output_path)
     gallery_result = GalleryBuilder(
         inference, preprocessor, tracker, settings
     ).build(
         args.gallery,
         gallery_output=args.gallery_output,
         probe_output=args.output,
+        top_k_gallery_dir=top_k_dir,
     )
     logger.info(
         "Gallery ready: %d identities from %d video(s)",
@@ -317,15 +376,24 @@ def run(args: argparse.Namespace) -> int:
     processor = ProbeProcessor(
         inference, preprocessor, tracker, matcher, settings
     )
-    outcome = processor.process(args.probe, args.output)
+    outcome = processor.process(
+        args.probe,
+        args.output,
+        top_k_gallery_dir=top_k_dir,
+        person_index_start=len(gallery_result.top_k_persons) + 1,
+    )
+    all_top_k_persons = list(gallery_result.top_k_persons) + list(outcome.top_k_persons)
+    top_k_index = write_gallery_index(top_k_dir, all_top_k_persons, settings.person_top_k)
 
     json_path = resolve_output_json_path(args.json, outcome.video_path)
     outcome.json_path = json_path
     tracker_info = {
+        "detection_model": getattr(tracker, "det_model_path", None),
         "pose_model": getattr(tracker, "pose_model_path", None),
         "segmentation_model": getattr(tracker, "seg_model_path", None),
         "torch_device": str(inference.device),
         "yolo_device": tracker.device_arg,
+        "cpu_threads": getattr(tracker, "threads", None),
         "heatmap_config": str(
             heatmap_config if heatmap_config is not None else DEFAULT_HEATMAP_CONFIG
         ),
@@ -378,6 +446,10 @@ def run(args: argparse.Namespace) -> int:
             )
     logger.info("Annotated probe video saved to: %s", outcome.video_path)
     logger.info("Summary JSON saved to: %s", json_path)
+    logger.info(
+        "Per-person Top-K gallery (K=%d, %d people) saved to: %s",
+        settings.person_top_k, len(all_top_k_persons), top_k_index,
+    )
     return 0
 
 

@@ -190,6 +190,7 @@ class GaitSequencePreprocessor:
         self,
         evaluator_transform=None,
         heatmap_config_path: Optional[str | Path] = None,
+        input_channels: int = 3,
     ) -> None:
         self.heatmap_config_path = heatmap_config_path
         module, cfg = _load_heatmap_cfg(heatmap_config_path)
@@ -208,6 +209,7 @@ class GaitSequencePreprocessor:
         self._heatmap_generator_args = dict(cfg.get("heatmap_generator_args", {}))
         self._align_args = dict(cfg.get("align_args", {}))
         self.evaluator_transform = evaluator_transform
+        self.input_channels = int(input_channels)
         self.silhouette_size = int(cfg.get("align_args", {}).get("final_img_size", 64))
         self.min_keypoints_default = 6
         logger.info(
@@ -421,17 +423,31 @@ class GaitSequencePreprocessor:
         )
         if info.num_frames <= 0:
             return False, info
+        # SkeletonGaitPP fuses heatmap + silhouette (3 channels) and therefore
+        # needs valid silhouettes.  Heatmap-only models (DeepGaitV2 / SkeletonGait,
+        # 2 channels) do not depend on the silhouette channel.
+        needs_silhouette = self.input_channels == 3
+        silhouette_ok = (
+            info.valid_silhouette_frames >= int(min_valid_silhouette_frames)
+            if needs_silhouette
+            else True
+        )
         ok = (
             info.num_frames >= int(min_track_frames)
             and info.valid_pose_frames >= int(min_valid_pose_frames)
-            and info.valid_silhouette_frames >= int(min_valid_silhouette_frames)
+            and silhouette_ok
         )
         if not ok and info.reason is None:
+            silhouette_part = (
+                f", valid_silhouette={info.valid_silhouette_frames}/"
+                f"{min_valid_silhouette_frames}"
+                if needs_silhouette
+                else ""
+            )
             info.reason = (
                 f"insufficient sequence (frames={info.num_frames}/"
                 f"{min_track_frames}, valid_pose={info.valid_pose_frames}/"
-                f"{min_valid_pose_frames}, valid_silhouette="
-                f"{info.valid_silhouette_frames}/{min_valid_silhouette_frames})"
+                f"{min_valid_pose_frames}{silhouette_part})"
             )
         return ok, info
 
@@ -442,7 +458,11 @@ class GaitSequencePreprocessor:
         min_keypoints: int = 6,
         max_span_frames: Optional[int] = None,
     ) -> Tuple[Optional[np.ndarray], SequenceBuildInfo]:
-        """Build a ``[T, 3, H, W]`` input tensor from a ``Track``."""
+        """Build a ``[T, C, H, W]`` input tensor from a ``Track``.
+
+        ``C`` equals ``self.input_channels``: 3 for SkeletonGait++ (2 heatmap +
+        1 silhouette) or 2 for heatmap-only DeepGaitV2/SkeletonGait models.
+        """
         best_segment, filled_frames, info = self.analyze_track(
             track,
             max_internal_gap=max_internal_gap,
@@ -454,7 +474,7 @@ class GaitSequencePreprocessor:
         if info.valid_pose_frames == 0:
             info.reason = info.reason or "no frames with enough valid pose keypoints"
             return None, info
-        if info.valid_silhouette_frames == 0:
+        if self.input_channels == 3 and info.valid_silhouette_frames == 0:
             info.reason = info.reason or "no valid silhouettes"
             return None, info
 
@@ -551,6 +571,15 @@ class GaitSequencePreprocessor:
             prepared = prepared[0]
         if prepared.ndim != 4 or prepared.shape[1] != 3:
             info.reason = f"unexpected prepared sequence shape {prepared.shape}"
+            return None, info
+        if self.input_channels == 2:
+            # Heatmap-only model (SkeletonGait / DeepGaitV2): keep [limb, joint].
+            prepared = prepared[:, :2]
+        elif self.input_channels == 1:
+            # Silhouette-only model: keep the silhouette channel.
+            prepared = prepared[:, 2:3]
+        elif self.input_channels != 3:
+            info.reason = f"unsupported input_channels={self.input_channels}"
             return None, info
         if prepared.size == 0:
             info.reason = "empty prepared sequence"

@@ -5,53 +5,76 @@ An end-to-end video-based gait recognition demo built on the existing OpenGait
 
 Given one or more gallery videos and a probe video, the demo:
 
-1. Detects and tracks people in every video (YOLO11x pose + ByteTrack, plus YOLO11x
-   segmentation for silhouettes).
-2. Builds SkeletonGait++ inputs (COCO-17 pose heatmaps + aligned silhouettes)
+1. Detects people with **YOLOX** (ONNX Runtime, CPU) and tracks them with
+   **ByteTrack**, assigning persistent per-person tracking IDs.
+2. Estimates body pose/landmarks with **YOLO11 Pose** and extracts human
+   silhouettes with **PaddleSeg PP-HumanSegV2-Lite**, associating both to the
+   same ByteTrack IDs.
+3. Builds SkeletonGait++ inputs (COCO-17 pose heatmaps + aligned silhouettes)
    for each track.
-3. Extracts embeddings with the unmodified `SkeletonGaitPP` network and a
+4. Extracts embeddings with the unmodified `SkeletonGaitPP` network and a
    matching SkeletonGait++ checkpoint.
-4. Turns reliable gallery tracks into distinct gallery identities (optionally
+5. Turns reliable gallery tracks into distinct gallery identities (optionally
    merging duplicate/fragmented tracks by embedding distance).
-5. Matches each probe track against the gallery, reporting Top-K identities,
+6. Matches each probe track against the gallery, reporting Top-K identities,
    distances, scores and reliability status.
-6. Saves an annotated **gallery** video (per-person Gallery IDs) and an
-   annotated **probe** video (matched Gallery IDs), plus a JSON summary.
+7. Saves an annotated **gallery** video (per-person Gallery IDs), an annotated
+   **probe** video (matched Gallery IDs), a **per-person Top-K frame gallery**
+   (each tracked person gets its own entry with only its K best frames), and a
+   JSON summary.
 
 OpenGait model, architecture and evaluator code are **not** modified.
+
+**CPU-only:** the entire pipeline runs on CPU. YOLOX runs through ONNX
+Runtime's `CPUExecutionProvider`, PaddleSeg through `paddle.set_device("cpu")`,
+and Ultralytics (YOLO11 Pose + ByteTrack) and PyTorch (SkeletonGait++) are
+forced to CPU. No CUDA libraries are required.
 
 ## Setup
 
 ### 1. Python dependencies
 
-The demo adds dependencies beyond core OpenGait (Ultralytics, OpenCV,
-torchvision, `lap`, etc.). They are documented in [requirements.txt](../requirements.txt).
+The demo adds dependencies beyond core OpenGait (ONNX Runtime, PaddlePaddle,
+PaddleSeg, Ultralytics, OpenCV, torchvision, `lap`, etc.). They are documented
+in [requirements.txt](../requirements.txt).
 
 ```bash
-# If needed, install the PyTorch build matching your CUDA environment first.
+# Install CPU-only PyTorch wheels first so no CUDA libraries are pulled in.
+pip install torch==2.5.1 torchvision==0.20.1 \
+    --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 ```
 
-The tested environment uses Python 3.10, PyTorch 2.12.1+cu130, torchvision
-0.27.1+cu130, OpenCV 5.1, Ultralytics 8.4.x, `einops`, `lap`, and `tensorboard`
-(required by OpenGait's imports). `tensorboard` was added because OpenGait's
-`BaseModel` imports it even though the demo does not train or use TensorBoard.
-`scikit-learn` is required by OpenGait's KNN keypoint padding.
+The tested CPU environment uses Python 3.9, PyTorch 2.5.1+cpu, torchvision
+0.20.1+cpu, NumPy 1.26.4, OpenCV 4.10, Ultralytics 8.3.200, ONNX Runtime
+1.19.2, PaddlePaddle 2.6.2, PaddleSeg 2.8.0, `einops`, `lap`, `tensorboard`
+(required by OpenGait's imports) and `scikit-learn` (OpenGait's KNN keypoint
+padding). NumPy is pinned below 2.0 because PaddlePaddle 2.6.x is built against
+NumPy 1.x.
 
 ### 2. Pretrained weights
 
-The demo defaults to the official SkeletonGait++ GREW checkpoint when it is
-present, and otherwise falls back to the SUSTech1K checkpoint:
+The demo supports two OpenGait gait architectures and auto-detects which one a
+checkpoint uses:
+
+- **SkeletonGait++** (`model_cfg.model: SkeletonGaitPP`): fuses 2 pose-heatmap
+  channels + 1 silhouette channel (3-channel input).
+- **SkeletonGait / DeepGaitV2** (`model_cfg.model: DeepGaitV2`): heatmap-only
+  (2-channel input). The GREW checkpoint is this architecture.
+
+The demo defaults to the GREW checkpoint when it is present, and otherwise
+falls back to the SUSTech1K SkeletonGait++ checkpoint:
 
 | File | Source | Matching config |
 | --- | --- | --- |
-| `weights/SkeletonGaitPP-180000.pt` (default when present) | [OpenGait model zoo GREW checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/GREW/DeepGaitV2/SkeletonGait/checkpoints/SkeletonGait-180000.pt) | auto-selected `configs/skeletongait/skeletongait++_GREW.yaml` |
+| `weights/SkeletonGaitPP-180000.pt` (default when present; GREW SkeletonGait/DeepGaitV2, 2-channel heatmap-only) | [OpenGait model zoo GREW checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/GREW/DeepGaitV2/SkeletonGait/checkpoints/SkeletonGait-180000.pt) | auto-selected `configs/skeletongait/skeletongait_GREW.yaml` |
 | `weights/SkeletonGaitPP_30_DA-50000.pt` | [OpenGait model zoo SUSTech1K checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/SUSTech1K/SkeletonGaitPP/SkeletonGaitPP/checkpoints/SkeletonGaitPP_30_DA-50000.pt) | auto-selected `configs/skeletongait/skeletongait++_SUSTech1K.yaml` |
-| `weights/yolo11x-pose.pt` (default) | Ultralytics YOLO11x pose release asset | — |
-| `weights/yolo11x-seg.pt` (default) | Ultralytics YOLO11x segmentation release asset | — |
+| `weights/yolox_tiny.onnx` (default detector) | [YOLOX 0.1.1rc0 release](https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx) | — |
+| `weights/yolo11n-pose.pt` (default pose) | Ultralytics YOLO11n pose release asset | — |
+| `weights/paddleseg_pp_humansegv2_lite/human_pp_humansegv2_lite_192x192_pretrained/model.pdparams` (default silhouette) | [PaddleSeg PP-HumanSegV2-Lite](https://paddleseg.bj.bcebos.com/dygraph/pp_humanseg_v2/human_pp_humansegv2_lite_192x192_pretrained.zip) | — |
 
-YOLO weights are downloaded and are cached in `weights/` (ignored by git via
-`*.pt`). Download or verify all assets with:
+Model weights are cached in `weights/` (ignored by git via `*.pt`; ONNX and
+PaddleSeg files are also kept out of git). Download or verify all assets with:
 
 ```bash
 # Default preset is GREW (SkeletonGaitPP-180000.pt).
@@ -59,26 +82,47 @@ python scripts/download_demo_assets.py --preset grew
 
 # Or explicitly request the SUSTech1K checkpoint.
 python scripts/download_demo_assets.py --preset sustech1k
+
+# Skip the SkeletonGait++ checkpoint and only fetch detector/pose/segmentation.
+python scripts/download_demo_assets.py --skip-checkpoint
 ```
 
 `--checkpoint` can point to any local checkpoint path. `--config` is optional:
 when omitted, the demo inspects the checkpoint architecture and auto-selects
-the matching SkeletonGait++ config from `configs/skeletongait/`
-(`SkeletonGaitPP-180000.pt` selects `skeletongait++_GREW.yaml`;
+the matching config from `configs/skeletongait/`
+(`SkeletonGaitPP-180000.pt` selects `skeletongait_GREW.yaml`;
 `SkeletonGaitPP_30_DA-50000.pt` selects `skeletongait++_SUSTech1K.yaml`).
-If auto-selection fails, pass `--config` explicitly with a SkeletonGait++
-config that matches the checkpoint.
+If auto-selection fails, pass `--config` explicitly with a config that matches
+the checkpoint.
 
 ## Usage
 
-Default command (uses `weights/SkeletonGaitPP-180000.pt` and auto-selects the
-GREW config when available):
+CPU-only command (uses `weights/SkeletonGaitPP-180000.pt` and auto-selects
+`skeletongait_GREW.yaml` when available; falls back to
+`SkeletonGaitPP_30_DA-50000.pt` + `skeletongait++_SUSTech1K.yaml`):
 
 ```bash
 python demo.py \
   --gallery gallery.mp4 \
   --probe probe3.mp4 \
   --top_k 3 \
+  --person-top-k 5 \
+  --output output/demo_result.mp4
+```
+
+The pipeline always runs on CPU. `--device cpu` is the default; passing
+`--device auto` or `--device cuda` logs a warning and still runs on CPU. Use
+`--num-threads` to bound CPU threads and `--resize`/`--frame-stride` to trade
+speed for accuracy on slower machines:
+
+```bash
+python demo.py \
+  --gallery gallery.mp4 \
+  --probe probe.mp4 \
+  --person-top-k 5 \
+  --num-threads 4 \
+  --resize 640 \
+  --frame-stride 1 \
   --output output/demo_result.mp4
 ```
 
@@ -89,7 +133,7 @@ python demo.py \
   --gallery path/to/gallery.mp4 \
   --probe path/to/probe.mp4 \
   --top_k 3 \
-  --config configs/skeletongait/skeletongait++_GREW.yaml \
+  --config configs/skeletongait/skeletongait_GREW.yaml \
   --checkpoint weights/SkeletonGaitPP-180000.pt \
   --output output/demo_result.mp4
 ```
@@ -172,6 +216,43 @@ Probe reliability statuses:
 Tracks with fewer than `--min-track-frames` frames, too few valid pose frames,
 or too few valid silhouettes never produce embeddings.
 
+### Per-person Top-K frame gallery
+
+In addition to the annotated videos, the demo writes a **per-person Top-K
+gallery** under `<probe_output_stem>_gallery_topk/` (override with
+`--gallery-top-k-dir`). Every tracked person — from both gallery and probe
+videos — gets its own folder and its own logical gallery entry. Results from
+different tracking IDs are never mixed.
+
+For each person the collector keeps only the **K highest-ranked frames**
+(`--person-top-k`, default `5`) and writes:
+
+```
+<probe_output_stem>_gallery_topk/
+├── manifest.json                       # index of all persons + criterion
+├── person_001_<source>_track_<id>/
+│   ├── top_01_frame_000045.jpg         # rank 1 (best) crop + label
+│   ├── top_02_frame_000044.jpg
+│   ├── ...
+│   ├── contact_sheet.jpg               # all selected Top-K crops in one sheet
+│   └── manifest.json                   # ranks, frames, quality, bbox, paths
+└── person_002_<source>_track_<id>/
+    └── ...
+```
+
+Ranking is deterministic and computed independently per tracking ID:
+
+```
+quality = 0.45 * detector_confidence
+        + 0.35 * (valid_keypoints / 17) * mean_visible_keypoint_confidence
+        + 0.20 * min(1, silhouette_coverage / 0.35)
+```
+
+Ties are broken by lower frame index first. If a person has fewer than K valid
+observations, all of them are kept and `selected_count < top_k_limit` is
+recorded explicitly. This is distinct from `--top_k`, which controls how many
+gallery **identities** are shown per probe track.
+
 ## Outputs
 
 - Annotated probe video at `--output` (default `output/demo_result.mp4`).
@@ -180,12 +261,20 @@ or too few valid silhouettes never produce embeddings.
   `output/demo_result_gallery.mp4`). Use `--gallery-output` to override the
   path; with multiple gallery source videos, pass a directory (one annotated
   video is written per source).
+- Per-person Top-K frame gallery under `<probe_output_stem>_gallery_topk/`
+  (override with `--gallery-top-k-dir`): one folder per tracked person with its
+  K best crops, a contact sheet and a manifest, plus a top-level `manifest.json`
+  indexing every person. See
+  [Per-person Top-K frame gallery](#per-person-top-k-frame-gallery).
 - Summary JSON next to the probe video (`<output_stem>_summary.json`) or at
   `--json`. It contains:
   - `gallery.identities` with source/track/frame statistics,
   - `gallery.rejected_tracks` with rejection reasons,
+  - `gallery.top_k_persons` / `probe.top_k_persons` with the per-person Top-K
+    selection (ranks, frames, quality, bbox, crop paths),
   - `gallery.annotated_videos` / `outputs.annotated_gallery_videos` with the
     written gallery video path(s),
+  - `outputs.per_person_top_k_gallery_dir` / `outputs.per_person_top_k_manifest`,
   - `probe.tracks` with final status, reliability, validity counts, best match,
     distance, score and Top-K candidates for every probe track,
   - metric/config/checkpoint/model paths and settings.
@@ -210,7 +299,8 @@ per frame:
 
 ### 1. Skeleton -> limb + joint heatmaps
 
-For each frame, YOLO pose provides 17 COCO keypoints `(x, y, confidence)`.
+For each frame, YOLO11 Pose provides 17 COCO keypoints `(x, y, confidence)`
+(matched to the ByteTrack box by IoU).
 
 1. `GaitSequencePreprocessor.build_sequence` cleans the pose: missing or
    invalid joints are zeroed and every valid joint gets visibility `1.0` (the
@@ -233,8 +323,10 @@ For each frame, YOLO pose provides 17 COCO keypoints `(x, y, confidence)`.
 
 ### 2. Silhouette -> aligned silhouette channel
 
-1. YOLO11x segmentation predicts a person mask; `match_boxes_to_masks` matches
-   it to each pose box by IoU (with a containment fallback).
+1. PaddleSeg PP-HumanSegV2-Lite predicts a per-frame human foreground mask.
+   Each ByteTrack box crops its own region from that mask (falling back to a
+   pose-derived silhouette when the crop is empty or `--no-segmentation` is
+   set).
 2. `align_silhouette` converts the cropped mask to binary (`0/255`), crops it
    vertically to the non-empty person rows, resizes it to height `64` while
    preserving aspect ratio (`INTER_CUBIC`), recenters it horizontally from the
@@ -447,7 +539,7 @@ flowchart TD
         C2 --> C3["_load_skeletongaitpp_class()<br/>build_network() + load_state_dict(strict)<br/>to(device) + eval()"]
         C3 --> C4["build_evaluator_transform()"]
         B --> P["GaitSequencePreprocessor.__init__()<br/>load_heatmap_preprocessing_module()<br/>_load_heatmap_cfg()"]
-        B --> T["VideoPersonTracker.__init__()<br/>YOLO pose + optional YOLO seg"]
+        B --> T["VideoPersonTracker.__init__()<br/>YOLOX ONNX + ByteTrack + YOLO11 Pose + PaddleSeg"]
         B --> S["DemoSettings"]
         C4 --> READY["model, preprocessor, tracker and settings ready"]
         P --> READY
@@ -458,7 +550,7 @@ flowchart TD
     subgraph GAL [1. Gallery enrollment - GalleryBuilder.build]
         READY --> G0["expand_video_sources()<br/>resolve_gallery_video_paths()"]
         G0 --> G1["for each gallery video:<br/>tracker.process_video(source)"]
-        G1 --> G1a["detect_frame() per frame:<br/>YOLO pose track() + optional seg predict()<br/>match_boxes_to_masks() → _crop_silhouette()<br/>align_silhouette() or silhouette_from_pose()"]
+        G1 --> G1a["detect_frame() per frame:<br/>YOLOX detect() → ByteTrack update()<br/>YOLO11 Pose detect() → IoU match to tracks<br/>PaddleSeg predict_mask() → _crop_silhouette()<br/>align_silhouette() or silhouette_from_pose()"]
         G1a --> G2["for each track: _extract_candidate()"]
         G2 --> G2a{"is_reliable_track()?"}
         G2a -->|No| G2r["record rejected_track"]
@@ -468,7 +560,7 @@ flowchart TD
         G2d --> G2e{"dedup threshold set and<br/>non-overlapping match?"}
         G2e -->|Yes| G2f["merge into existing Gallery ID<br/>keep longer template + alias"]
         G2e -->|No| G2g["new Gallery ID<br/>window embeddings + mean"]
-        G2f --> G3["after all videos:<br/>AnnotationRenderer.render_gallery()<br/>write gallery MP4"]
+        G2f --> G3["after all videos:<br/>AnnotationRenderer.render_gallery()<br/>write gallery MP4 + per-person Top-K gallery"]
         G2g --> G3
         G2r --> G3
     end
@@ -478,7 +570,7 @@ flowchart TD
     end
 
     subgraph PROBE [3. Probe processing - ProbeProcessor.process]
-        M0 --> P0["open probe video; for each frame:<br/>tracker.detect_frame()"]
+        M0 --> P0["open probe video; for each frame:<br/>tracker.detect_frame() + Top-K collector"]
         P0 --> P1["add observation to Track state"]
         P1 --> P2{"_update_state() due?<br/>first result or embed_interval elapsed"}
         P2 -->|No| P7{"more frames?"}
@@ -490,7 +582,7 @@ flowchart TD
         P6 --> P7
         P7 -->|Yes| P0
         P7 -->|No| P8["after last frame: _finalize_state() per track<br/>full-track build_sequence() → trim<br/>inference.embed_windows() → match_embedding()"]
-        P8 --> P9["_render_final_probe_video()<br/>AnnotationRenderer.render()<br/>boxes, track IDs, Gallery IDs, Top-K panel<br/>write probe MP4"]
+        P8 --> P9["_render_final_probe_video()<br/>AnnotationRenderer.render()<br/>boxes, track IDs, Gallery IDs, Top-K panel<br/>write probe MP4 + finalize per-person Top-K gallery"]
     end
 
     P9 --> OUT["write_summary_json()<br/>summary JSON next to probe video"]
@@ -503,14 +595,16 @@ For a quick text version of the same flow:
 demo.py -> cli.run()
   -> load checkpoint + auto config + evaluator transform
   -> load heatmap preprocessing config
-  -> load YOLO pose/seg models
+  -> load YOLOX ONNX + YOLO11 Pose + PaddleSeg PP-HumanSegV2-Lite (CPU)
   -> gallery: track videos -> per-track quality gate -> build [T,3,64,44]
              -> trim -> embed windows -> Gallery IDs -> render gallery video
+             -> per-person Top-K frame gallery (independent per track ID)
   -> GaitMatcher (gallery windows + metric)
   -> probe: track frame-by-frame -> online rolling embed + EMA matching
            -> finalize every track with full-track window embeddings
            -> render probe video with Top-K panel
-  -> write summary JSON
+           -> per-person Top-K frame gallery (independent per track ID)
+  -> write per-person Top-K gallery manifest + summary JSON
 ```
 
 ## Robustness and temporal aggregation
@@ -546,14 +640,15 @@ demo.py -> cli.run()
 | --- | --- |
 | `demo.py` | CLI entry point. |
 | `gait_demo/cli.py` | Argument parsing, validation, orchestration and final logging. |
-| `gait_demo/opengait_adapter.py` | Unmodified SkeletonGait++ network loading/inference, config auto-selection/loading, heatmap module loading, OpenGait metric computation. |
+| `gait_demo/opengait_adapter.py` | Unmodified OpenGait model loading/inference (SkeletonGait++ and DeepGaitV2/SkeletonGait), architecture detection + config auto-selection, heatmap module loading, OpenGait metric computation. |
 | `gait_demo/preprocessing.py` | Silhouette alignment and pose-heatmap + silhouette sequence construction using OpenGait preprocessing classes. |
-| `gait_demo/detection.py` | YOLO pose tracking (ByteTrack), YOLO segmentation masks, pose-mask matching, track data structures. |
+| `gait_demo/detection.py` | CPU-only person stack: YOLOX ONNX detector, ByteTrack tracker, YOLO11 Pose landmarks, PaddleSeg PP-HumanSegV2-Lite silhouettes, pose/box association, track data structures. |
+| `gait_demo/gallery_topk.py` | Per-person Top-K frame gallery: bounded per-track selection, deterministic quality ranking, crop/contact-sheet/manifest writing. |
 | `gait_demo/matching.py` | Gallery identity / candidate data classes, Top-K matching, score mapping. |
 | `gait_demo/pipeline.py` | Gallery enrollment/dedup, gallery/probe video rendering, online probe tracking/aggregation, finalization, summary JSON writing. |
 | `gait_demo/visualization.py` | OpenCV annotation rendering (boxes, Gallery IDs, tracker IDs, skeletons, Top-K panel, status). |
-| `gait_demo/utils.py` | Logging, path resolution, weight downloads. |
-| `scripts/download_demo_assets.py` | Downloads checkpoint and YOLO weights. |
+| `gait_demo/utils.py` | Logging, path resolution, weight downloads (YOLOX/YOLO11/PaddleSeg), CPU runtime/threading setup, frame resize helpers. |
+| `scripts/download_demo_assets.py` | Downloads the SkeletonGait++ checkpoint plus YOLOX, YOLO11 Pose and PaddleSeg weights. |
 
 The pipeline classes (`GalleryBuilder`, `GaitMatcher`, `ProbeProcessor`,
 `AnnotationRenderer`) are independent of argparse and return structured results
@@ -563,21 +658,29 @@ and frames, so a web/GUI front end can reuse them without the CLI.
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `--top_k` | `3` | Clamped to gallery size with a warning. |
-| `--config` | auto | Auto-selected from checkpoint architecture; must have `model_cfg.model: SkeletonGaitPP`. |
+| `--top_k` | `3` | Top-K gallery **identities** shown per probe track; clamped to gallery size with a warning. |
+| `--person-top-k` | `5` | K for the per-person Top-K **frame** gallery (independent per tracking ID). |
+| `--gallery-top-k-dir` | `<probe_stem>_gallery_topk/` | Output directory for the per-person Top-K frame gallery. |
+| `--config` | auto | Auto-selected from checkpoint architecture; supports `SkeletonGaitPP` and `DeepGaitV2` (SkeletonGait). |
 | `--checkpoint` | `weights/SkeletonGaitPP-180000.pt` if present, else `weights/SkeletonGaitPP_30_DA-50000.pt` | Must match the config architecture. |
-| `--device` | `auto` | Uses CUDA when available, else CPU. |
-| `--pose-model` / `--seg-model` | `weights/yolo11x-pose.pt` / `weights/yolo11x-seg.pt` | Missing known YOLO weights auto-download unless `--no-auto-download-weights`; pass `yolo11n-*` for faster CPU runs. |
+| `--device` | `cpu` | CPU-only pipeline; `auto`/`cuda` are ignored with a warning. |
+| `--det-model` | `weights/yolox_tiny.onnx` | YOLOX ONNX person detector (COCO class 0); pass `yolox_s.onnx` for higher accuracy. |
+| `--pose-model` | `weights/yolo11n-pose.pt` | YOLO11 Pose landmarks; pass a larger `yolo11*-pose.pt` for accuracy. |
+| `--seg-model` | `weights/paddleseg_pp_humansegv2_lite/.../model.pdparams` | PaddleSeg PP-HumanSegV2-Lite checkpoint. |
+| `--det-conf` / `--det-iou` | `0.25` / `0.45` | YOLOX person detection score and NMS IoU thresholds. |
 | `--no-segmentation` | off | Use pose-derived silhouette fallback. |
-| `--pose-conf` / `--seg-conf` | `0.25` | Detection thresholds. |
-| `--tracker` | `bytetrack.yaml` | Ultralytics tracker config. |
-| `--imgsz` | `640` | YOLO inference size. |
+| `--pose-conf` / `--seg-conf` | `0.25` / `0.5` | YOLO11 Pose confidence and PaddleSeg foreground probability thresholds. |
+| `--tracker` | `bytetrack.yaml` | ByteTrack config (Ultralytics tracker YAML or local path). |
+| `--imgsz` | `640` | YOLO11 Pose inference size. |
+| `--frame-stride` | `1` | Run detection every Nth frame (`1` = every frame). |
+| `--resize` | unset | Optional frame resize: max side (e.g. `640`) or `WxH` (e.g. `960x540`). |
+| `--num-threads` | `0` (auto) | CPU threads for torch / ONNX Runtime / PaddlePaddle. |
 | `--min-track-frames` | `16` | Minimum sequence span before embedding. |
 | `--min-valid-pose-frames` | `8` | Minimum frames with >= `--min-keypoints` valid keypoints. |
 | `--min-valid-silhouette-frames` | `8` | Minimum frames with non-empty silhouette. |
 | `--max-gap` | `15` | Internal gap split/imputation threshold. |
 | `--edge-trim-ratio` | `0.1` | Fraction trimmed from each track end before embedding (`0` disables). |
-| `--max-embed-frames` | `120` | Max frames per embedding window; reduce if GPU OOM. |
+| `--max-embed-frames` | `120` | Max frames per embedding window; reduce if CPU memory is tight. |
 | `--embed-interval` | `10` | Online probe update interval. |
 | `--score-smoothing` | `0.5` | Distance EMA factor (`1.0` disables smoothing). |
 | `--match-threshold` | unset | Optional distance cutoff; larger best distances become `Unknown`. Calibrate for your data/config. |
@@ -592,11 +695,29 @@ and frames, so a web/GUI front end can reuse them without the CLI.
 
 ## Notes and limitations
 
-- The detector/segmenter are generic YOLO11 models, not fine-tuned for gait
+- **CPU-only by design.** All models run on CPU (ONNX Runtime CPU provider,
+  PaddlePaddle CPU, Ultralytics CPU, PyTorch CPU). Expect roughly 1.5–3 FPS
+  end-to-end on a modest multi-core CPU at 768×432 with the default tiny
+  models (detection+tracking only is faster than the full probe stage, which
+  also embeds sequences and renders the annotated video). Use `--resize`,
+  `--frame-stride`, or `--num-threads` to tune speed.
+- YOLOX (`yolox_tiny.onnx`), YOLO11 Pose (`yolo11n-pose.pt`) and PaddleSeg
+  PP-HumanSegV2-Lite are lightweight generic models, not fine-tuned for gait
   datasets; accuracy depends on clear, reasonably large person crops and good
-  masks. Use larger YOLO variants by passing `--pose-model` / `--seg-model` if
-  needed.
-- The GREW checkpoint is trained on GREW-style silhouettes. On in-the-wild
+  masks. Pass larger variants (`--det-model weights/yolox_s.onnx`,
+  `--pose-model weights/yolo11s-pose.pt`, etc.) if accuracy matters more than
+  speed.
+- Silhouettes come from a single per-frame PaddleSeg foreground mask; each
+  tracked box gets an aligned crop. Overlapping people share the same
+  foreground mask and may bleed into each other's crop. If segmentation fails
+  or is disabled, the pipeline falls back to pose-derived silhouettes and
+  records `from_segmentation=false`.
+- Pose keypoints are matched to ByteTrack boxes by IoU (plus optional
+  containment), so a missed pose detection yields a zero-keypoint observation
+  for that frame rather than a new identity.
+- The GREW checkpoint is a heatmap-only SkeletonGait (DeepGaitV2) model, so it
+  uses only the two pose-heatmap channels; the SUSTech1K SkeletonGait++
+  checkpoint additionally fuses the silhouette channel. On in-the-wild
   videos with strong side views, bags/backpacks, partial frame-edge crops or
   poor segmentation masks, gallery matching can be less reliable than on clean
   front/back views. Use clean gallery/probe views and inspect the annotated
