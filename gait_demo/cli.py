@@ -1,12 +1,12 @@
 """Command-line interface for the SkeletonGait++ video demo."""
-
+ 
 from __future__ import annotations
-
+ 
 import argparse
 import logging
 import sys
 from typing import List, Optional
-
+ 
 from .detection import VideoPersonTracker
 from .matching import GaitMatcher
 from .opengait_adapter import (
@@ -24,19 +24,19 @@ from .pipeline import (
 )
 from .gallery_topk import write_gallery_index
 from .preprocessing import GaitSequencePreprocessor
+from .track_refine import RefineSettings
 from .utils import (
     DEFAULT_PADDLESEG_MODEL,
     DEFAULT_POSE_MODEL,
-    DEFAULT_YOLOX_MODEL,
     normalize_resize_spec,
     resolve_repo_path,
     resolve_output_video_path,
     setup_logging,
 )
-
+ 
 logger = logging.getLogger(__name__)
-
-
+ 
+ 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="demo.py",
@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--probe", required=True, help="Probe video path (can contain multiple people).")
     parser.add_argument(
         "--top_k", "--top-k", dest="top_k", type=int, default=3,
-        help="Number of Top-K gallery identities to show for each probe track.",
+        help="For each gallery identity, mark only its K closest probe tracks.",
     )
     parser.add_argument(
         "--person-top-k", "--person_top_k", dest="person_top_k", type=int, default=5,
@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Summary JSON path (default: alongside output video as <stem>_summary.json).",
     )
-
+ 
     model_group = parser.add_argument_group("Models and device")
     model_group.add_argument(
         "--device", default="cpu",
@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     model_group.add_argument(
         "--det-model",
-        default=str(DEFAULT_YOLOX_MODEL),
+        default=str(REPO_ROOT / "weights" / "yolox_m.onnx"),
         help="YOLOX ONNX person detector (COCO class 0).",
     )
     model_group.add_argument(
@@ -148,22 +148,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not automatically download missing YOLO weights.",
     )
     model_group.add_argument("--heatmap-config", default=None, help="Optional pose heatmap preprocessing YAML override.")
-
+ 
     detect_group = parser.add_argument_group("Detection, pose, tracking")
-    detect_group.add_argument("--det-conf", type=float, default=0.25, help="YOLOX person detection confidence threshold.")
+    detect_group.add_argument("--det-conf", type=float, default=0.3, help="ByteTrack high-score threshold; lower boxes (>= 0.1) only extend existing tracks.")
+    detect_group.add_argument("--new-track-conf", type=float, default=0.35, help="Minimum score to start a new ID (raise if objects are detected as people).")
+    detect_group.add_argument("--det-tiles", type=int, default=2, help="Also detect on N x N overlapping tiles for distant people (1 = off, faster).")
+    detect_group.add_argument("--track-buffer", type=int, default=90, help="Frames (at 30 fps) a lost ID is kept alive.")
+    detect_group.add_argument("--track-match-thresh", type=float, default=0.85, help="ByteTrack max IoU distance for association (higher = more tolerant).")
+    detect_group.add_argument("--pose-crop-size", type=int, default=320, help="Per-person crop size for pose (0 = one full-frame pass at --imgsz).")
+    detect_group.add_argument("--kp-conf", type=float, default=0.3, help="Keypoints below this confidence are treated as missing.")
+    detect_group.add_argument("--min-pose-ratio", type=float, default=0.3, help="Drop tracks with a body pose in fewer than this fraction of frames.")
+    detect_group.add_argument("--keep-static-tracks", action="store_true", help="Keep tracks that never move (e.g. treadmill videos).")
+    detect_group.add_argument("--no-stitch", action="store_true", help="Do not re-link broken track IDs.")
+    detect_group.add_argument("--stitch-max-gap", type=float, default=3.0, help="Maximum gap in seconds bridged by re-linking.")
+    detect_group.add_argument("--stitch-min-sim", type=float, default=0.65, help="Minimum colour similarity (0-1) for re-linking.")
     detect_group.add_argument("--det-iou", type=float, default=0.45, help="YOLOX NMS IoU threshold.")
     detect_group.add_argument("--pose-conf", type=float, default=0.25, help="Pose detection confidence threshold.")
     detect_group.add_argument("--seg-conf", type=float, default=0.5, help="PaddleSeg foreground probability threshold.")
     detect_group.add_argument("--pose-iou", type=float, default=0.5, help="Pose NMS IoU threshold.")
     detect_group.add_argument("--seg-iou", type=float, default=0.5, help="Deprecated; ignored (PaddleSeg uses --seg-conf).")
     detect_group.add_argument("--tracker", default="bytetrack.yaml", help="Ultralytics tracker config (e.g. bytetrack.yaml, botsort.yaml).")
-    detect_group.add_argument("--imgsz", type=int, default=640, help="YOLO inference image size.")
+    detect_group.add_argument("--imgsz", type=int, default=960, help="YOLO pose inference image size.")
     detect_group.add_argument("--mask-match-iou", type=float, default=0.3, help="Pose-to-tracked-box matching IoU threshold.")
     detect_group.add_argument("--min-person-height", type=int, default=24, help="Ignore person boxes shorter than this (pixels).")
     detect_group.add_argument("--frame-stride", type=int, default=1, help="Run detection every Nth frame (1 = every frame).")
     detect_group.add_argument("--resize", default=None, help="Optional frame resize: max side (e.g. 640) or WxH (e.g. 960x540).")
     detect_group.add_argument("--num-threads", type=int, default=0, help="CPU thread count for torch/onnxruntime/paddle (0 = auto).")
-
+ 
     seq_group = parser.add_argument_group("Gait sequence and reliability")
     seq_group.add_argument("--min-track-frames", type=int, default=16, help="Minimum sequence span (frames) before embedding.")
     seq_group.add_argument("--min-valid-pose-frames", type=int, default=8, help="Minimum frames with enough valid pose keypoints.")
@@ -187,10 +198,19 @@ def build_parser() -> argparse.ArgumentParser:
             "the same time in the same video are never merged."
         ),
     )
-
+ 
     output_group = parser.add_argument_group("Output and debugging")
+    output_group.add_argument("--csv", default=None, help="Ranking CSV path (default: <output_stem>_ranking.csv).")
     output_group.add_argument("--display", action="store_true", help="Show annotated frames in a window while processing.")
     output_group.add_argument("--show-keypoints", action="store_true", help="Draw COCO-17 skeletons on the annotated video.")
+    output_group.add_argument(
+        "--all-persons-video", dest="all_persons_video", action="store_true", default=True,
+        help="Also write a probe video annotating every tracked person (<output>_all_persons.mp4).",
+    )
+    output_group.add_argument(
+        "--no-all-persons-video", dest="all_persons_video", action="store_false",
+        help="Do not write the all-persons annotated probe video.",
+    )
     output_group.add_argument(
         "--annotation-scale", type=float, default=1.0,
         help="Multiplier for all resolution-adaptive annotation sizes (fonts, boxes, panels).",
@@ -199,13 +219,18 @@ def build_parser() -> argparse.ArgumentParser:
     output_group.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     output_group.add_argument("--debug", action="store_true", help="Print full traceback on errors.")
     return parser
-
-
+ 
+ 
 def _validate_args(args: argparse.Namespace) -> None:
     if args.top_k < 1:
         raise ValueError("--top_k must be >= 1")
     if args.person_top_k < 1:
         raise ValueError("--person-top-k must be >= 1")
+    if args.det_tiles < 1:
+        raise ValueError("--det-tiles must be >= 1")
+    for name in ("new_track_conf", "kp_conf", "min_pose_ratio", "track_match_thresh", "stitch_min_sim"):
+        if not 0.0 <= getattr(args, name) <= 1.0:
+            raise ValueError(f"--{name.replace('_', '-')} must be in [0, 1]")
     if args.frame_stride < 1:
         raise ValueError("--frame-stride must be >= 1")
     if args.num_threads < 0:
@@ -251,8 +276,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-frames must be >= 1")
     if not 0.5 <= args.annotation_scale <= 2.5:
         raise ValueError("--annotation-scale must be between 0.5 and 2.5")
-
-
+ 
+ 
 def _default_checkpoint_path():
     candidates = [
         REPO_ROOT / "weights" / "SkeletonGaitPP-180000.pt",
@@ -262,8 +287,8 @@ def _default_checkpoint_path():
         if candidate.is_file():
             return candidate
     return candidates[0]
-
-
+ 
+ 
 def run(args: argparse.Namespace) -> int:
     config_path = resolve_repo_path(args.config) if args.config else None
     checkpoint_path = (
@@ -274,7 +299,7 @@ def run(args: argparse.Namespace) -> int:
     heatmap_config = (
         resolve_repo_path(args.heatmap_config) if args.heatmap_config else None
     )
-
+ 
     logger.info("Loading gait model and preprocessing...")
     inference = SkeletonGaitPPInference(
         config_path=config_path,
@@ -287,7 +312,7 @@ def run(args: argparse.Namespace) -> int:
         heatmap_config_path=heatmap_config,
         input_channels=inference.input_channels,
     )
-
+ 
     logger.info("Loading YOLOX detector, YOLO11 Pose and PaddleSeg models (CPU)...")
     tracker = VideoPersonTracker(
         det_model_path=args.det_model,
@@ -308,8 +333,14 @@ def run(args: argparse.Namespace) -> int:
         mask_match_iou=args.mask_match_iou,
         silhouette_size=preprocessor.silhouette_size,
         num_threads=args.num_threads,
+        new_track_conf=args.new_track_conf,
+        det_tiles=args.det_tiles,
+        track_buffer=args.track_buffer,
+        track_match_thresh=args.track_match_thresh,
+        pose_crop_size=args.pose_crop_size,
+        keypoint_conf=args.kp_conf,
     )
-
+ 
     settings = DemoSettings(
         top_k=args.top_k,
         person_top_k=args.person_top_k,
@@ -327,12 +358,21 @@ def run(args: argparse.Namespace) -> int:
         gallery_dedup_threshold=args.gallery_dedup_threshold,
         show_keypoints=args.show_keypoints,
         annotation_scale=args.annotation_scale,
+        all_persons_video=args.all_persons_video,
         display=args.display,
         max_frames=args.max_frames,
         frame_stride=args.frame_stride,
         resize=normalize_resize_spec(args.resize),
+        refine=RefineSettings(
+            min_keypoints=args.min_keypoints,
+            min_pose_ratio=args.min_pose_ratio,
+            stitch=not args.no_stitch,
+            stitch_max_gap_seconds=args.stitch_max_gap,
+            stitch_min_similarity=args.stitch_min_sim,
+            remove_static=not args.keep_static_tracks,
+        ),
     )
-
+ 
     logger.info("========== Gallery enrollment ==========")
     probe_output_path = resolve_output_video_path(args.output, args.probe)
     top_k_dir = resolve_top_k_gallery_dir(args.gallery_top_k_dir, probe_output_path)
@@ -353,7 +393,7 @@ def run(args: argparse.Namespace) -> int:
             "  - ID %d: %s (frames=%d, source=%s)",
             identity.identity_id, identity.name, identity.num_frames, identity.source,
         )
-
+ 
     matcher = GaitMatcher(
         inference,
         gallery_result.identities,
@@ -368,10 +408,10 @@ def run(args: argparse.Namespace) -> int:
         (
             f", match_threshold={matcher.match_threshold}"
             if matcher.match_threshold is not None
-            else ", match_threshold=not set (closest match always shown as Reliable)"
+            else ", match_threshold=not set (Top-K marked regardless of distance)"
         ),
     )
-
+ 
     logger.info("========== Probe processing ==========")
     processor = ProbeProcessor(
         inference, preprocessor, tracker, matcher, settings
@@ -381,10 +421,11 @@ def run(args: argparse.Namespace) -> int:
         args.output,
         top_k_gallery_dir=top_k_dir,
         person_index_start=len(gallery_result.top_k_persons) + 1,
+        ranking_csv=args.csv,
     )
     all_top_k_persons = list(gallery_result.top_k_persons) + list(outcome.top_k_persons)
     top_k_index = write_gallery_index(top_k_dir, all_top_k_persons, settings.person_top_k)
-
+ 
     json_path = resolve_output_json_path(args.json, outcome.video_path)
     outcome.json_path = json_path
     tracker_info = {
@@ -409,7 +450,7 @@ def run(args: argparse.Namespace) -> int:
         checkpoint_path=checkpoint_path,
         tracker_info=tracker_info,
     )
-
+ 
     logger.info("========== Results ==========")
     for track in outcome.tracks:
         if track.reliable:
@@ -417,7 +458,7 @@ def run(args: argparse.Namespace) -> int:
                 "Probe track %d: %s%s | best=%s distance=%.4f score=%.4f",
                 track.track_id,
                 track.status.upper(),
-                " (matched)" if track.matched else " (closest shown)",
+                " (in Top-K)" if track.matched else " (not marked)",
                 track.best_match,
                 track.best_distance if track.best_distance is not None else float("nan"),
                 track.best_score if track.best_score is not None else float("nan"),
@@ -445,14 +486,20 @@ def run(args: argparse.Namespace) -> int:
                 "Annotated gallery video saved to: %s", video["annotated_video"]
             )
     logger.info("Annotated probe video saved to: %s", outcome.video_path)
+    if outcome.all_persons_video_path:
+        logger.info(
+            "All-persons annotated probe video saved to: %s",
+            outcome.all_persons_video_path,
+        )
     logger.info("Summary JSON saved to: %s", json_path)
+    logger.info("Ranking CSV saved to: %s", outcome.ranking_csv)
     logger.info(
         "Per-person Top-K gallery (K=%d, %d people) saved to: %s",
         settings.person_top_k, len(all_top_k_persons), top_k_index,
     )
     return 0
-
-
+ 
+ 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -468,7 +515,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.debug:
             logger.exception("Full traceback:")
         return 1
-
-
+ 
+ 
 if __name__ == "__main__":
     sys.exit(main())
+ 

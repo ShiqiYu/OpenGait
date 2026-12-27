@@ -46,6 +46,7 @@ class TrackObservation:
     keypoints: np.ndarray  # (17, 3) pixels + confidence
     silhouette: np.ndarray  # (S, S) uint8
     from_segmentation: bool = False
+    appearance: Optional[np.ndarray] = None  # colour descriptor for re-linking
 
 
 @dataclass
@@ -224,6 +225,56 @@ def _nms_xyxy(
     return np.asarray(keep, dtype=np.int64)
 
 
+def _int_box(bbox: np.ndarray, width: int, height: int) -> Tuple[int, int, int, int]:
+    return (
+        max(0, int(math.floor(float(bbox[0])))),
+        max(0, int(math.floor(float(bbox[1])))),
+        min(width, int(math.ceil(float(bbox[2])))),
+        min(height, int(math.ceil(float(bbox[3])))),
+    )
+
+
+def _tile_windows(
+    width: int, height: int, tiles: int, overlap: float
+) -> List[Tuple[int, int, int, int]]:
+    """``tiles x tiles`` overlapping windows covering the frame."""
+    denom = tiles - (tiles - 1) * overlap
+    tile_w = min(width, int(math.ceil(width / denom)))
+    tile_h = min(height, int(math.ceil(height / denom)))
+    xs = [min(int(round(i * tile_w * (1 - overlap))), width - tile_w) for i in range(tiles)]
+    ys = [min(int(round(i * tile_h * (1 - overlap))), height - tile_h) for i in range(tiles)]
+    return [(x, y, x + tile_w, y + tile_h) for y in ys for x in xs]
+
+
+def appearance_descriptor(
+    frame: np.ndarray, bbox: np.ndarray, mask_roi: Optional[np.ndarray] = None
+) -> Optional[np.ndarray]:
+    """HSV histogram of torso and legs; dot product of two = colour similarity."""
+    x1, y1, x2, y2 = _int_box(bbox, frame.shape[1], frame.shape[0])
+    if x2 - x1 < 4 or y2 - y1 < 8:
+        return None
+    hsv = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    height, width = hsv.shape[:2]
+    if mask_roi is not None and mask_roi.shape == (height, width):
+        mask = mask_roi
+    else:
+        mask = np.zeros((height, width), dtype=np.uint8)
+        mask[:, width // 5 : width - width // 5] = 255
+    parts = []
+    for low, high in ((0.15, 0.5), (0.5, 0.9)):
+        top = int(height * low)
+        bottom = max(top + 1, int(height * high))
+        hist = cv2.calcHist(
+            [hsv[top:bottom]], [0, 1, 2], mask[top:bottom],
+            [8, 4, 4], [0, 180, 0, 256, 0, 256],
+        ).flatten()
+        total = float(hist.sum())
+        if total <= 0:
+            return None
+        parts.append(np.sqrt(hist / total))
+    return (np.concatenate(parts) / math.sqrt(2.0)).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # YOLOX ONNX detector (CPU)
 # ---------------------------------------------------------------------------
@@ -239,6 +290,8 @@ class YOLOXDetector:
         conf_threshold: float = 0.25,
         nms_iou: float = 0.45,
         num_threads: int = 0,
+        tiles: int = 1,
+        tile_overlap: float = 0.25,
     ) -> None:
         try:
             import onnxruntime as ort
@@ -252,6 +305,8 @@ class YOLOXDetector:
         self.model_path = str(path)
         self.conf_threshold = float(conf_threshold)
         self.nms_iou = float(nms_iou)
+        self.tiles = max(1, int(tiles))
+        self.tile_overlap = float(tile_overlap)
 
         options = ort.SessionOptions()
         threads = int(num_threads or 0)
@@ -374,10 +429,33 @@ class YOLOXDetector:
             f"{self._grids.shape[0]}; input shape may not match the ONNX export."
         )
 
+    def _candidates(self, image: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """One forward pass; person boxes above threshold, before NMS."""
+        height, width = int(image.shape[0]), int(image.shape[1])
+        tensor, ratio = self._preprocess(image)
+        outputs = self.session.run([self.output_name], {self.input_name: tensor})
+        predictions = self._decode(outputs[0])
+        # Person class is COCO class 0 -> column 5 in YOLOX output.
+        scores = predictions[:, 4] * predictions[:, 5]
+        mask = np.isfinite(scores) & (scores >= self.conf_threshold)
+        selected = predictions[mask]
+        boxes = np.empty((len(selected), 4), dtype=np.float32)
+        half = selected[:, 2:4] / 2.0
+        boxes[:, :2] = selected[:, :2] - half
+        boxes[:, 2:] = selected[:, :2] + half
+        boxes /= float(ratio)
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0.0, float(width))
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0.0, float(height))
+        return boxes, scores[mask].astype(np.float32)
+
     def detect(
         self, frame: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Detect people; returns ``(boxes_xyxy, scores, class_ids)``."""
+        """Detect people; returns ``(boxes_xyxy, scores, class_ids)``.
+
+        With ``tiles > 1`` the frame is also scanned in overlapping tiles so
+        that distant (small) people survive the resize to the model input.
+        """
         if frame is None or frame.size == 0:
             return (
                 np.zeros((0, 4), dtype=np.float32),
@@ -387,43 +465,31 @@ class YOLOXDetector:
         if frame.ndim == 2:
             frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
         height, width = int(frame.shape[0]), int(frame.shape[1])
-        tensor, ratio = self._preprocess(frame)
-        outputs = self.session.run([self.output_name], {self.input_name: tensor})
-        predictions = self._decode(outputs[0])
+        boxes, scores = self._candidates(frame)
+        if self.tiles > 1:
+            all_boxes, all_scores = [boxes], [scores]
+            for x0, y0, x1, y1 in _tile_windows(width, height, self.tiles, self.tile_overlap):
+                part, part_scores = self._candidates(frame[y0:y1, x0:x1])
+                # A box cut by an inner tile edge is a partial person; another
+                # tile or the full-frame pass sees that person whole.
+                cut = np.zeros(len(part), dtype=bool)
+                if x0 > 0:
+                    cut |= part[:, 0] <= 2
+                if y0 > 0:
+                    cut |= part[:, 1] <= 2
+                if x1 < width:
+                    cut |= part[:, 2] >= (x1 - x0) - 2
+                if y1 < height:
+                    cut |= part[:, 3] >= (y1 - y0) - 2
+                all_boxes.append(part[~cut] + np.array([x0, y0, x0, y0], dtype=np.float32))
+                all_scores.append(part_scores[~cut])
+            boxes = np.concatenate(all_boxes, axis=0)
+            scores = np.concatenate(all_scores, axis=0)
 
-        # Person class is COCO class 0 -> column 5 in YOLOX output.
-        objectness = predictions[:, 4]
-        scores = objectness * predictions[:, 5]
-        mask = np.isfinite(scores) & (scores >= self.conf_threshold)
-        if not np.any(mask):
-            return (
-                np.zeros((0, 4), dtype=np.float32),
-                np.zeros((0,), dtype=np.float32),
-                np.zeros((0,), dtype=np.int64),
-            )
-
-        selected = predictions[mask]
-        selected_scores = scores[mask].astype(np.float32)
-        boxes_cxcywh = selected[:, :4]
-        boxes = np.empty((len(selected), 4), dtype=np.float32)
-        boxes[:, 0] = boxes_cxcywh[:, 0] - boxes_cxcywh[:, 2] / 2.0
-        boxes[:, 1] = boxes_cxcywh[:, 1] - boxes_cxcywh[:, 3] / 2.0
-        boxes[:, 2] = boxes_cxcywh[:, 0] + boxes_cxcywh[:, 2] / 2.0
-        boxes[:, 3] = boxes_cxcywh[:, 1] + boxes_cxcywh[:, 3] / 2.0
-        boxes /= float(ratio)
-        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0.0, float(width))
-        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0.0, float(height))
-
-        keep = _nms_xyxy(boxes, selected_scores, self.nms_iou)
-        if keep.size == 0:
-            return (
-                np.zeros((0, 4), dtype=np.float32),
-                np.zeros((0,), dtype=np.float32),
-                np.zeros((0,), dtype=np.int64),
-            )
+        keep = _nms_xyxy(boxes, scores, self.nms_iou)
         return (
             boxes[keep].astype(np.float32),
-            selected_scores[keep].astype(np.float32),
+            scores[keep].astype(np.float32),
             np.zeros((len(keep),), dtype=np.int64),
         )
 
@@ -463,6 +529,54 @@ class PoseLandmarkModel:
         except Exception as exc:
             raise RuntimeError(f"Failed to load YOLO11 pose model {path}: {exc}") from exc
         logger.info("YOLO11 pose model ready: %s (device=cpu, imgsz=%d)", path, self.imgsz)
+
+    def estimate_crops(
+        self,
+        frame: np.ndarray,
+        boxes: np.ndarray,
+        crop_size: int = 320,
+        padding: float = 0.15,
+        min_iou: float = 0.3,
+    ) -> np.ndarray:
+        """Top-down pose on an upscaled crop of every person: ``(N, 17, 3)``."""
+        height, width = int(frame.shape[0]), int(frame.shape[1])
+        keypoints = np.zeros((len(boxes), 17, 3), dtype=np.float32)
+        crops, meta = [], []
+        for index, box in enumerate(boxes):
+            x1, y1, x2, y2 = [float(v) for v in box]
+            pad_x, pad_y = padding * (x2 - x1), padding * (y2 - y1)
+            left, top, right, bottom = _int_box(
+                (x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y), width, height
+            )
+            if right - left < 4 or bottom - top < 4:
+                continue
+            crops.append(frame[top:bottom, left:right])
+            local = np.array([x1 - left, y1 - top, x2 - left, y2 - top], dtype=np.float32)
+            meta.append((index, left, top, local))
+        if not crops:
+            return keypoints
+        results = self.model.predict(
+            crops,
+            classes=[0],
+            conf=self.conf_threshold,
+            iou=self.iou_threshold,
+            imgsz=int(crop_size),
+            device=self.device,
+            verbose=False,
+        )
+        for result, (index, left, top, local) in zip(results, meta):
+            if result.boxes is None or len(result.boxes) == 0 or result.keypoints is None:
+                continue
+            found = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
+            overlap = _box_iou_matrix(local[None, :], found)[0]
+            best = int(np.argmax(overlap))
+            if overlap[best] < min_iou:
+                continue
+            kp = result.keypoints.data[best].detach().cpu().numpy().astype(np.float32).copy()
+            kp[:, 0] += left
+            kp[:, 1] += top
+            keypoints[index] = kp
+        return keypoints
 
     def detect(
         self, frame: np.ndarray
@@ -588,6 +702,8 @@ class PaddleHumanSegmenter:
         resized = cv2.resize(
             frame, (self.input_width, self.input_height), interpolation=cv2.INTER_LINEAR
         )
+        # PaddleSeg's own pipeline feeds RGB; OpenCV frames are BGR.
+        resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         x = resized.astype(np.float32) / 255.0
         x = (x - 0.5) / 0.5
         tensor = np.ascontiguousarray(x.transpose(2, 0, 1)[None, ...], dtype=np.float32)
@@ -743,7 +859,7 @@ class VideoPersonTracker:
             "human_pp_humansegv2_lite_192x192_pretrained/model.pdparams"
         ),
         device: str = "cpu",
-        det_conf: float = 0.25,
+        det_conf: float = 0.3,
         det_iou: float = 0.45,
         pose_conf: float = 0.25,
         pose_iou: float = 0.5,
@@ -759,6 +875,13 @@ class VideoPersonTracker:
         mask_match_iou: Optional[float] = None,
         silhouette_size: int = 64,
         num_threads: int = 0,
+        new_track_conf: float = 0.35,
+        track_low_conf: float = 0.1,
+        track_buffer: int = 90,
+        track_match_thresh: float = 0.85,
+        det_tiles: int = 2,
+        pose_crop_size: int = 320,
+        keypoint_conf: float = 0.3,
     ) -> None:
         if device is not None and str(device).strip().lower() not in ("", "auto", "cpu"):
             logger.warning(
@@ -779,7 +902,22 @@ class VideoPersonTracker:
             pose_match_iou if mask_match_iou is None else mask_match_iou
         )
         self.silhouette_size = int(silhouette_size)
-        self.tracker_args = load_bytetrack_config(tracker_cfg, tracker_overrides)
+        self.pose_crop_size = int(pose_crop_size)
+        self.keypoint_conf = float(keypoint_conf)
+        # ByteTrack needs the LOW-score boxes too (second association), so the
+        # detector keeps them and the tracker does the thresholding.
+        low_conf = min(float(track_low_conf), self.det_conf)
+        overrides = {
+            "track_high_thresh": self.det_conf,
+            "track_low_thresh": low_conf,
+            "new_track_thresh": max(float(new_track_conf), self.det_conf),
+            "track_buffer": int(track_buffer),
+            "match_thresh": float(track_match_thresh),
+            # Score fusion demands IoU*score, which drops low-score (far) people.
+            "fuse_score": False,
+        }
+        overrides.update(tracker_overrides or {})
+        self.tracker_args = load_bytetrack_config(tracker_cfg, overrides)
         self.tracker: Optional[Any] = None
         self._tracker_fps = 30.0
 
@@ -787,9 +925,10 @@ class VideoPersonTracker:
             det_model_path,
             weights_dir=weights_dir,
             auto_download=auto_download,
-            conf_threshold=det_conf,
+            conf_threshold=low_conf,
             nms_iou=det_iou,
             num_threads=self.threads,
+            tiles=det_tiles,
         )
         self.det_model_path = self.detector.model_path
 
@@ -839,7 +978,9 @@ class VideoPersonTracker:
             raise RuntimeError(
                 f"Could not import Ultralytics ByteTrack tracker: {exc}"
             ) from exc
-        self.tracker = BYTETracker(self.tracker_args, frame_rate=self._tracker_fps)
+        tracker_args = types.SimpleNamespace(**vars(self.tracker_args))
+        tracker_args.track_buffer = int(self._tracker_fps / 30.0 * tracker_args.track_buffer)
+        self.tracker = BYTETracker(tracker_args)
 
     def _parse_tracks(
         self,
@@ -866,10 +1007,14 @@ class VideoPersonTracker:
             track_id = int(round(float(row[4])))
             score = float(row[5])
             bbox = np.asarray(row[:4], dtype=np.float32).copy()
-            det_index = int(round(float(row[7]))) if row.size >= 8 else -1
-            if 0 <= det_index < len(raw_boxes):
-                bbox = np.asarray(raw_boxes[det_index], dtype=np.float32).copy()
-                score = float(raw_scores[det_index])
+            # row[7] indexes ByteTrack's filtered (high/low score) subset, not
+            # raw_boxes, so find the source detection by overlap instead.
+            if len(raw_boxes):
+                overlap = _box_iou_matrix(bbox[None, :], raw_boxes)[0]
+                best = int(np.argmax(overlap))
+                if overlap[best] >= 0.5:
+                    bbox = np.asarray(raw_boxes[best], dtype=np.float32).copy()
+                    score = float(raw_scores[best])
             bbox[[0, 2]] = np.clip(bbox[[0, 2]], 0.0, float(width))
             bbox[[1, 3]] = np.clip(bbox[[1, 3]], 0.0, float(height))
             if bbox[2] - bbox[0] <= 1.0 or bbox[3] - bbox[1] <= 1.0:
@@ -877,35 +1022,56 @@ class VideoPersonTracker:
             parsed.append((track_id, bbox, score))
         return parsed
 
+    def _segment_person(self, frame: np.ndarray, bbox: np.ndarray) -> Optional[np.ndarray]:
+        """PP-HumanSeg on a square crop around ONE person; returns a box-sized mask.
+
+        Running it on the whole frame at 192x192 leaves a distant person only a
+        few pixels tall.
+        """
+        if self.segmenter is None:
+            return None
+        height, width = int(frame.shape[0]), int(frame.shape[1])
+        x1, y1, x2, y2 = _int_box(bbox, width, height)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        side = int(math.ceil(max(x2 - x1, y2 - y1) * 1.1)) + 2
+        left = (x1 + x2 - side) // 2
+        top = (y1 + y2 - side) // 2
+        canvas = np.full((side, side, 3), 127, dtype=np.uint8)
+        sx1, sy1 = max(0, left), max(0, top)
+        sx2, sy2 = min(width, left + side), min(height, top + side)
+        canvas[sy1 - top : sy2 - top, sx1 - left : sx2 - left] = frame[sy1:sy2, sx1:sx2]
+        mask = self.segmenter.predict_mask(canvas)
+        if mask is None:
+            return None
+        person = (mask[y1 - top : y2 - top, x1 - left : x2 - left] > 0).astype(np.uint8)
+        # Keep the largest blob: neighbours inside the box are not this person.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(person, 8)
+        if count <= 1:
+            return None
+        biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        person = (labels == biggest).astype(np.uint8) * 255
+        if float(np.mean(person > 0)) < 0.08:
+            return None
+        return person
+
     def _crop_silhouette(
         self,
-        mask: Optional[np.ndarray],
+        mask_roi: Optional[np.ndarray],
         bbox: np.ndarray,
         keypoints: np.ndarray,
         frame_shape: Tuple[int, int],
     ) -> Tuple[np.ndarray, bool]:
+        if mask_roi is not None:
+            aligned = align_silhouette(mask_roi, self.silhouette_size)
+            if np.any(aligned > 0):
+                return aligned, True
+        # Pose fallback. Without a pose, never fabricate a solid rectangle.
         height, width = int(frame_shape[0]), int(frame_shape[1])
-        x1 = max(0, int(math.floor(float(bbox[0]))))
-        y1 = max(0, int(math.floor(float(bbox[1]))))
-        x2 = min(width, int(math.ceil(float(bbox[2]))))
-        y2 = min(height, int(math.ceil(float(bbox[3]))))
-        if x2 <= x1 or y2 <= y1:
-            return (
-                np.zeros((self.silhouette_size, self.silhouette_size), dtype=np.uint8),
-                False,
-            )
-
-        if mask is not None:
-            crop = mask[y1:y2, x1:x2]
-            if crop.size and np.any(crop > 0):
-                aligned = align_silhouette(crop, self.silhouette_size)
-                if np.any(aligned > 0):
-                    return aligned, True
-
-        pose_mask = silhouette_from_pose(keypoints, bbox, (height, width))
-        crop = pose_mask[y1:y2, x1:x2]
-        if crop.size and np.any(crop > 0):
-            aligned = align_silhouette(crop, self.silhouette_size)
+        x1, y1, x2, y2 = _int_box(bbox, width, height)
+        if x2 > x1 and y2 > y1 and int(np.sum(keypoints[:, 2] > 0)) >= 6:
+            pose_mask = silhouette_from_pose(keypoints, bbox, (height, width))
+            aligned = align_silhouette(pose_mask[y1:y2, x1:x2], self.silhouette_size)
             if np.any(aligned > 0):
                 return aligned, False
         return (
@@ -939,32 +1105,32 @@ class VideoPersonTracker:
         if not tracked:
             return []
 
-        # Match independent YOLO11 Pose predictions to the ByteTrack boxes.
-        pose_boxes, _pose_scores, pose_keypoints = self.pose_model.detect(frame)
-        pose_matches = match_boxes_to_masks(
-            np.stack([item[1] for item in tracked], axis=0).astype(np.float32),
-            pose_boxes,
-            iou_threshold=self.pose_match_iou,
-            containment_threshold=0.0,
-        )
-
-        # Run semantic human segmentation once per frame if there are people.
-        human_mask = None
-        if self.segmenter is not None:
-            human_mask = self.segmenter.predict_mask(frame)
+        track_boxes = np.stack([item[1] for item in tracked], axis=0).astype(np.float32)
+        if self.pose_crop_size > 0:
+            all_keypoints = self.pose_model.estimate_crops(
+                frame, track_boxes, self.pose_crop_size
+            )
+        else:  # old behaviour: one full-frame pose pass matched by IoU
+            pose_boxes, _pose_scores, pose_keypoints = self.pose_model.detect(frame)
+            matches = match_boxes_to_masks(
+                track_boxes, pose_boxes,
+                iou_threshold=self.pose_match_iou,
+                containment_threshold=0.0,
+            )
+            all_keypoints = np.zeros((len(tracked), 17, 3), dtype=np.float32)
+            for row, match in enumerate(matches):
+                if match >= 0:
+                    all_keypoints[row] = pose_keypoints[match]
 
         per_id: Dict[int, TrackObservation] = {}
         for index, (track_id, bbox, score) in enumerate(tracked):
-            pose_index = pose_matches[index] if index < len(pose_matches) else -1
-            if 0 <= pose_index < len(pose_keypoints):
-                kp = np.asarray(pose_keypoints[pose_index], dtype=np.float32).copy()
-                if kp.shape != (17, 3):
-                    kp = np.zeros((17, 3), dtype=np.float32)
-            else:
-                kp = np.zeros((17, 3), dtype=np.float32)
+            kp = np.asarray(all_keypoints[index], dtype=np.float32).copy()
+            # Hidden joints are still predicted; drop the unreliable ones.
+            kp[kp[:, 2] < self.keypoint_conf] = 0.0
 
+            mask_roi = self._segment_person(frame, bbox)
             silhouette, from_segmentation = self._crop_silhouette(
-                human_mask, bbox, kp, (height, width)
+                mask_roi, bbox, kp, (height, width)
             )
             observation = TrackObservation(
                 frame_index=int(frame_index),
@@ -973,6 +1139,7 @@ class VideoPersonTracker:
                 keypoints=kp,
                 silhouette=silhouette,
                 from_segmentation=bool(from_segmentation),
+                appearance=appearance_descriptor(frame, bbox, mask_roi),
             )
             previous = per_id.get(track_id)
             if previous is None or observation.confidence > previous.confidence:

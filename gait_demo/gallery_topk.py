@@ -1,42 +1,42 @@
 """Per-person Top-K frame gallery with deterministic independent ranking.
-
+ 
 Each gallery tracking ID is a separate logical person entry.  While a gallery
 video streams, only the best K crops per track are kept in memory (a bounded
 top-K heap per person), so results from different tracker IDs are never mixed.
 The ranking criterion is deterministic:
-
+ 
     quality = 0.45 * detector_confidence
             + 0.35 * (valid_keypoints / 17) * mean_visible_keypoint_confidence
             + 0.20 * min(1, silhouette_coverage / 0.35)
-
+ 
 Ties are broken by lower frame index first.  At most K frames are rendered and
 written per person; if a person has fewer than K valid observations, all of
 them are kept and ``selected_count < K`` is recorded explicitly.
 """
-
+ 
 from __future__ import annotations
-
+ 
 import json
 import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-
+ 
 import cv2
 import numpy as np
-
+ 
 from .utils import safe_slug
-
+ 
 logger = logging.getLogger(__name__)
-
+ 
 GALLERY_TOP_K_CRITERION = (
     "quality = 0.45*detector_confidence + 0.35*(valid_keypoints/17)*"
     "mean_visible_keypoint_confidence + 0.20*min(1, silhouette_coverage/0.35); "
     "sort by rounded quality descending, then lower frame_index first"
 )
-
-
+ 
+ 
 def observation_quality(observation: Any) -> Tuple[float, Dict[str, Any]]:
     """Compute the deterministic per-frame quality score and its components."""
     keypoints = getattr(observation, "keypoints", None)
@@ -44,7 +44,7 @@ def observation_quality(observation: Any) -> Tuple[float, Dict[str, Any]]:
         kp = np.zeros((0, 3), dtype=np.float32)
     else:
         kp = np.asarray(keypoints, dtype=np.float32)
-
+ 
     if kp.ndim == 2 and kp.shape[1] >= 3 and kp.shape[0] == 17:
         finite = np.isfinite(kp).all(axis=-1)
         valid = (
@@ -60,7 +60,7 @@ def observation_quality(observation: Any) -> Tuple[float, Dict[str, Any]]:
     else:
         valid_count = 0
         pose_conf_mean = 0.0
-
+ 
     pose_quality = (valid_count / 17.0) * pose_conf_mean
     silhouette = getattr(observation, "silhouette", None)
     if silhouette is None:
@@ -86,8 +86,8 @@ def observation_quality(observation: Any) -> Tuple[float, Dict[str, Any]]:
         "from_segmentation": bool(getattr(observation, "from_segmentation", False)),
     }
     return quality_rounded, components
-
-
+ 
+ 
 def _crop_person(
     frame: np.ndarray, bbox: np.ndarray, max_height: int = 360
 ) -> np.ndarray:
@@ -118,8 +118,8 @@ def _crop_person(
             interpolation=cv2.INTER_AREA,
         )
     return crop
-
-
+ 
+ 
 @dataclass
 class _TopKFrame:
     frame_index: int
@@ -127,23 +127,23 @@ class _TopKFrame:
     components: Dict[str, Any]
     bbox: List[float]
     crop: np.ndarray
-
+ 
     @property
     def order_key(self) -> Tuple[float, int]:
         # Higher quality first; ties: lower frame_index first.
         return (-self.quality, int(self.frame_index))
-
-
+ 
+ 
 @dataclass
 class _PersonEntry:
     track_id: int
     total_observations: int = 0
     frames: List[_TopKFrame] = field(default_factory=list)
-
-
+ 
+ 
 class VideoTopKGalleryCollector:
     """Collect bounded per-track Top-K crops while a gallery video streams."""
-
+ 
     def __init__(
         self,
         source_path: str | Path,
@@ -164,7 +164,7 @@ class VideoTopKGalleryCollector:
         self.person_index_start = int(person_index_start)
         self.crop_max_height = int(crop_max_height)
         self._entries: Dict[int, _PersonEntry] = {}
-
+ 
     def __call__(
         self,
         frame_index: int,
@@ -202,7 +202,22 @@ class VideoTopKGalleryCollector:
                 if candidate.order_key < worst.order_key:
                     entry.frames[worst_index] = candidate
             entry.frames.sort(key=lambda item: item.order_key)
-
+ 
+    def apply_id_map(self, id_map: Dict[int, int]) -> None:
+        """Merge stitched tracker IDs and drop rejected (non-person) ones."""
+        merged: Dict[int, _PersonEntry] = {}
+        for old_id, entry in self._entries.items():
+            new_id = id_map.get(old_id)
+            if new_id is None:
+                continue
+            target = merged.setdefault(new_id, _PersonEntry(track_id=new_id))
+            target.total_observations += entry.total_observations
+            target.frames.extend(entry.frames)
+        for entry in merged.values():
+            entry.frames.sort(key=lambda item: item.order_key)
+            del entry.frames[self.top_k :]
+        self._entries = merged
+ 
     def _annotate_crop(self, crop: np.ndarray, lines: List[str]) -> np.ndarray:
         crop_h, crop_w = crop.shape[:2]
         font = cv2.FONT_HERSHEY_DUPLEX
@@ -226,7 +241,7 @@ class VideoTopKGalleryCollector:
             )
             y += line_heights[index]
         return canvas
-
+ 
     def _write_contact_sheet(self, images: List[np.ndarray], destination: Path, title: str) -> None:
         if not images:
             return
@@ -260,7 +275,7 @@ class VideoTopKGalleryCollector:
             x_offset = x + (cell_w - w) // 2
             sheet[y:y + h, x_offset:x_offset + w] = image
         cv2.imwrite(str(destination), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-
+ 
     def finalize(
         self,
         track_status: Optional[Dict[int, Dict[str, Any]]] = None,
@@ -319,7 +334,7 @@ class VideoTopKGalleryCollector:
                 )
             else:
                 contact_path = None  # type: ignore[assignment]
-
+ 
             record: Dict[str, Any] = {
                 "person_index": person_index,
                 "source": self.source_path,
@@ -347,8 +362,8 @@ class VideoTopKGalleryCollector:
             )
             records.append(manifest)
         return records, next_person_index
-
-
+ 
+ 
 def write_gallery_index(
     gallery_root: str | Path, persons: List[Dict[str, Any]], top_k: int
 ) -> Path:
@@ -365,3 +380,4 @@ def write_gallery_index(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     return index_path
+ 

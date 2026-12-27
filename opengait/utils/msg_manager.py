@@ -6,7 +6,6 @@ import torchvision.utils as vutils
 import os.path as osp
 from time import strftime, localtime
 
-from torch.utils.tensorboard import SummaryWriter
 from .common import is_list, is_tensor, ts2np, mkdir, Odict, NoOp
 import logging
 
@@ -18,6 +17,8 @@ class MessageManager:
         self.time = time.time()
 
     def init_manager(self, save_path, log_to_file, log_iter, iteration=0):
+        from torch.utils.tensorboard import SummaryWriter
+
         self.iteration = iteration
         self.log_iter = log_iter
         mkdir(osp.join(save_path, "summary/"))

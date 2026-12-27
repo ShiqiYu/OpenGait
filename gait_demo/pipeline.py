@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,8 +15,17 @@ import numpy as np
 
 from .detection import Track, VideoPersonTracker, VideoTracks
 from .gallery_topk import VideoTopKGalleryCollector, write_gallery_index
-from .matching import GalleryIdentity, GaitMatcher, MatchResult
+from .matching import GalleryIdentity, GaitMatcher
 from .preprocessing import GaitSequencePreprocessor, SequenceBuildInfo
+from .ranking import (
+    boxes_by_frame,
+    draw_all_persons,
+    draw_matches,
+    rank_probe_tracks,
+    select_top_k,
+    write_ranking_csv,
+)
+from .track_refine import RefineSettings, refine_tracks
 from .utils import (
     open_video_writer,
     path_stem,
@@ -27,7 +36,6 @@ from .visualization import (
     AnnotationRenderer,
     AnnotationStyle,
     GalleryTrackView,
-    TrackRenderInfo,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,10 +63,12 @@ class DemoSettings:
     gallery_dedup_threshold: Optional[float] = None
     show_keypoints: bool = False
     annotation_scale: float = 1.0
+    all_persons_video: bool = True
     display: bool = False
     max_frames: Optional[int] = None
     frame_stride: int = 1
     resize: Optional[str] = None
+    refine: RefineSettings = field(default_factory=RefineSettings)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,9 +88,11 @@ class DemoSettings:
             "gallery_dedup_threshold": self.gallery_dedup_threshold,
             "show_keypoints": bool(self.show_keypoints),
             "annotation_scale": float(self.annotation_scale),
+            "all_persons_video": bool(self.all_persons_video),
             "display": bool(self.display),
             "frame_stride": int(self.frame_stride),
             "resize": self.resize,
+            "refine": asdict(self.refine),
         }
 
 
@@ -495,6 +507,13 @@ class GalleryBuilder:
                 resize=self.settings.resize,
                 on_frame=collector,
             )
+            video_tracks.tracks, id_map = refine_tracks(
+                video_tracks.tracks,
+                video_tracks.info.fps,
+                self.settings.refine,
+                label=f"gallery:{source_path.name}",
+            )
+            collector.apply_id_map(id_map)
             video_record: Dict[str, Any] = {
                 "path": str(source_path),
                 "fps": video_tracks.info.fps,
@@ -714,16 +733,7 @@ class GalleryBuilder:
 class ProbeTrackState:
     track_id: int
     track: Track
-    embedding_history: List[np.ndarray] = field(default_factory=list)
-    distances_smoothed: Optional[np.ndarray] = None
-    match_result: Optional[MatchResult] = None
-    status: str = "collecting"
-    message: Optional[str] = None
-    collected_frames: int = 0
-    last_embed_frame: Optional[int] = None
-    last_embed_obs_count: int = 0
-    last_info: Optional[SequenceBuildInfo] = None
-    last_error: Optional[str] = None
+    distances: Optional[np.ndarray] = None  # to every gallery identity
 
 
 @dataclass
@@ -779,6 +789,9 @@ class ProbeOutcome:
     duration_seconds: float
     top_k_gallery_dir: Optional[str] = None
     top_k_persons: List[Dict[str, Any]] = field(default_factory=list)
+    ranking: List[Dict[str, Any]] = field(default_factory=list)
+    ranking_csv: Optional[Path] = None
+    all_persons_video_path: Optional[Path] = None
 
 
 class ProbeProcessor:
@@ -797,153 +810,11 @@ class ProbeProcessor:
         self.tracker = tracker
         self.matcher = matcher
         self.settings = settings
-        self.renderer = AnnotationRenderer(
-            show_keypoints=settings.show_keypoints,
-            style=AnnotationStyle(scale_multiplier=settings.annotation_scale),
-        )
-
-    def _collecting_message(self, info: SequenceBuildInfo) -> str:
-        if info.num_frames < self.settings.min_track_frames:
-            return (
-                f"{info.num_frames}/{self.settings.min_track_frames} frames "
-                f"(valid pose {info.valid_pose_frames}, silhouettes {info.valid_silhouette_frames})"
-            )
-        if info.valid_pose_frames < self.settings.min_valid_pose_frames:
-            return (
-                f"valid pose {info.valid_pose_frames}/"
-                f"{self.settings.min_valid_pose_frames} frames"
-            )
-        if info.valid_silhouette_frames < self.settings.min_valid_silhouette_frames:
-            return (
-                f"valid silhouettes {info.valid_silhouette_frames}/"
-                f"{self.settings.min_valid_silhouette_frames} frames"
-            )
-        return info.reason or "not enough reliable frames yet"
-
-    def _update_state(self, state: ProbeTrackState, frame_index: int) -> None:
-        settings = self.settings
-        if (
-            state.match_result is not None
-            and state.last_embed_frame is not None
-            and frame_index - state.last_embed_frame < int(settings.embed_interval)
-        ):
-            return
-
-        ok, info = self.preprocessor.is_reliable_track(
-            state.track,
-            min_track_frames=settings.min_track_frames,
-            min_valid_pose_frames=settings.min_valid_pose_frames,
-            min_valid_silhouette_frames=settings.min_valid_silhouette_frames,
-            max_internal_gap=settings.max_internal_gap,
-            min_keypoints=settings.min_keypoints,
-            max_span_frames=settings.max_embed_frames,
-        )
-        state.collected_frames = int(info.num_frames)
-        if not ok:
-            if state.match_result is None:
-                state.status = "collecting"
-                state.message = self._collecting_message(info)
-                state.last_info = info
-            return
-
-        if (
-            state.match_result is not None
-            and state.last_embed_obs_count == len(state.track.observations)
-        ):
-            return
-
-        sequence, info = self.preprocessor.build_sequence(
-            state.track,
-            max_internal_gap=settings.max_internal_gap,
-            min_keypoints=settings.min_keypoints,
-            max_span_frames=settings.max_embed_frames,
-        )
-        if sequence is None:
-            state.last_error = info.reason or "sequence construction failed"
-            state.last_embed_frame = frame_index
-            state.last_embed_obs_count = len(state.track.observations)
-            if state.match_result is None:
-                state.status = "error"
-                state.message = info.reason or "sequence construction failed"
-            return
-
-        sequence = trim_sequence_edges(sequence, settings.edge_trim_ratio)
-        try:
-            embedding = self.inference.embed(sequence)
-        except Exception as exc:
-            state.last_error = f"embedding failed: {exc}"
-            state.last_embed_frame = frame_index
-            state.last_embed_obs_count = len(state.track.observations)
-            if state.match_result is None:
-                state.status = "error"
-                state.message = f"embedding failed: {exc}"
-            logger.warning("Probe track %d embedding failed: %s", state.track_id, exc)
-            return
-
-        state.last_error = None
-        state.last_info = info
-        state.embedding_history.append(embedding)
-        if len(state.embedding_history) > int(settings.embedding_history):
-            state.embedding_history = state.embedding_history[
-                -int(settings.embedding_history):
-            ]
-        aggregated = np.mean(
-            np.stack(state.embedding_history, axis=0), axis=0
-        ).astype(np.float32)
-        try:
-            distances = self.matcher.distances(aggregated)
-        except Exception as exc:
-            state.last_error = f"matching failed: {exc}"
-            state.last_embed_frame = frame_index
-            state.last_embed_obs_count = len(state.track.observations)
-            if state.match_result is None:
-                state.status = "error"
-                state.message = f"matching failed: {exc}"
-            logger.warning("Probe track %d matching failed: %s", state.track_id, exc)
-            return
-
-        alpha = float(settings.score_smoothing)
-        if state.distances_smoothed is not None and 0.0 < alpha < 1.0:
-            state.distances_smoothed = (
-                alpha * distances + (1.0 - alpha) * state.distances_smoothed
-            ).astype(np.float32)
-        else:
-            state.distances_smoothed = distances.astype(np.float32)
-
-        try:
-            result = self.matcher.result_from_distances(
-                state.distances_smoothed, frames_used=int(info.num_frames)
-            )
-        except Exception as exc:
-            state.last_error = f"matching failed: {exc}"
-            state.last_embed_frame = frame_index
-            state.last_embed_obs_count = len(state.track.observations)
-            if state.match_result is None:
-                state.status = "error"
-                state.message = f"matching failed: {exc}"
-            return
-
-        state.match_result = result
-        state.status = result.status
-        state.message = None
-        state.last_embed_frame = frame_index
-        state.last_embed_obs_count = len(state.track.observations)
-        state.collected_frames = int(info.num_frames)
 
     def _finalize_state(self, state: ProbeTrackState) -> ProbeTrackSummary:
+        """Embed one complete (stitched) track and compare it with the gallery."""
         settings = self.settings
-        best_match = None
-        best_distance = None
-        best_score = None
-        frames_used = None
-        top_k: List[Dict[str, Any]] = []
-        reason = None
-        matched = False
-        reliable = False
-
-        # Always recompute the final track match using the full observed track
-        # (temporally averaged windows), which is more accurate than a single
-        # short online rolling window.
+        status, reason, result = "insufficient", None, None
         ok, info = self.preprocessor.is_reliable_track(
             state.track,
             min_track_frames=settings.min_track_frames,
@@ -952,83 +823,47 @@ class ProbeProcessor:
             max_internal_gap=settings.max_internal_gap,
             min_keypoints=settings.min_keypoints,
         )
-        if info.num_frames > 0:
-            state.last_info = info
-        if ok:
-            sequence, seq_info = self.preprocessor.build_sequence(
+        if not ok:
+            reason = info.reason or "track ended before enough reliable frames"
+        else:
+            sequence, info = self.preprocessor.build_sequence(
                 state.track,
                 max_internal_gap=settings.max_internal_gap,
                 min_keypoints=settings.min_keypoints,
             )
-            if seq_info.num_frames > 0:
-                state.last_info = seq_info
-            if sequence is not None:
+            if sequence is None:
+                status, reason = "error", info.reason or "sequence construction failed"
+            else:
                 try:
-                    sequence = trim_sequence_edges(
-                        sequence, settings.edge_trim_ratio
-                    )
+                    sequence = trim_sequence_edges(sequence, settings.edge_trim_ratio)
                     embedding, _ = self.inference.embed_windows(
                         sequence, max_frames=settings.max_embed_frames
                     )
-                    result = self.matcher.match_embedding(
-                        embedding, frames_used=int(sequence.shape[0])
+                    state.distances = self.matcher.distances(embedding)
+                    result = self.matcher.result_from_distances(
+                        state.distances, frames_used=int(sequence.shape[0])
                     )
-                    state.match_result = result
-                    state.status = result.status
-                    state.message = None
-                    state.last_error = None
+                    status = result.status
                 except Exception as exc:
-                    if state.match_result is not None:
-                        logger.warning(
-                            "Final full-track embedding failed for probe track %d (%s); "
-                            "keeping the online result.",
-                            state.track_id, exc,
-                        )
-                    else:
-                        state.last_error = f"embedding failed: {exc}"
-                        state.status = "error"
-                        reason = state.last_error
-            elif state.match_result is None:
-                state.status = "error" if seq_info.reason else "insufficient"
-                reason = seq_info.reason
-        elif state.match_result is None:
-            state.status = "insufficient"
-            reason = info.reason or "track ended before enough reliable frames"
+                    status, reason = "error", f"embedding failed: {exc}"
+                    logger.warning("Probe track %d: %s", state.track_id, reason)
 
-        result = state.match_result
-        if result is not None:
-            reliable = True
-            matched = result.matched
-            frame_used_value = (
-                frames_used if frames_used is not None else result.frames_used
-            )
-            best_match = result.best_name
-            best_distance = result.best_distance
-            best_score = result.best_score
-            frames_used = frame_used_value
-            top_k = [candidate.to_dict() for candidate in result.top_k]
-            status = result.status
-            reason = state.last_error if state.last_error else None
-        else:
-            status = state.status if state.status in ("insufficient", "error") else "insufficient"
-            reason = reason or state.last_error or state.message
-        info = state.last_info
         return ProbeTrackSummary(
             track_id=state.track_id,
             status=status,
-            reliable=reliable,
-            matched=matched,
+            reliable=result is not None,
+            matched=False,  # set after the gallery-wide ranking
             first_frame=state.track.first_frame,
             last_frame=state.track.last_frame,
             num_frames=state.track.num_frames,
             num_observations=len(state.track.observations),
-            valid_pose_frames=int(info.valid_pose_frames) if info else 0,
-            valid_silhouette_frames=int(info.valid_silhouette_frames) if info else 0,
-            best_match=best_match,
-            best_distance=best_distance,
-            best_score=best_score,
-            frames_used=frames_used,
-            top_k=top_k,
+            valid_pose_frames=int(info.valid_pose_frames),
+            valid_silhouette_frames=int(info.valid_silhouette_frames),
+            best_match=result.best_name if result else None,
+            best_distance=result.best_distance if result else None,
+            best_score=result.best_score if result else None,
+            frames_used=result.frames_used if result else None,
+            top_k=[c.to_dict() for c in result.top_k] if result else [],
             reason=reason,
         )
 
@@ -1040,32 +875,27 @@ class ProbeProcessor:
     def _open_writer(path: Path, fps: float, width: int, height: int):
         return open_video_writer(path, fps, width, height)
 
-    def _render_final_probe_video(
+    def _render_annotated_video(
         self,
         probe_path: Path,
-        states: Dict[int, ProbeTrackState],
-        summaries: List[ProbeTrackSummary],
         output_path: Path,
+        tracks: Dict[int, Track],
+        track_ids,
+        drawer,
         fps: float,
         width: int,
         height: int,
         frames_limit: int,
+        log_message: str = "Saved annotated probe video: %s (%d frames)",
     ) -> bool:
-        summary_by_id = {summary.track_id: summary for summary in summaries}
-        frame_to_tracks: Dict[int, List[Tuple[int, Any]]] = {}
-        for track_id, state in states.items():
-            for frame_index, observation in state.track.observations.items():
-                frame_to_tracks.setdefault(int(frame_index), []).append(
-                    (int(track_id), observation)
-                )
+        frame_to_boxes = boxes_by_frame(
+            tracks, track_ids, max_gap=max(1, int(round(fps)))
+        )
 
         capture = cv2.VideoCapture(str(probe_path))
         if not capture.isOpened():
             capture.release()
             raise RuntimeError(f"Could not reopen probe video for annotation: {probe_path}")
-        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        if total_frames <= 0:
-            total_frames = int(frames_limit)
         settings = self.settings
         display_enabled = bool(settings.display)
         window_name = "SkeletonGait++ Demo (press q to stop)"
@@ -1095,48 +925,7 @@ class ProbeProcessor:
                         width, height = frame_width, frame_height
                     writer = self._open_writer(output_path, fps, width, height)
 
-                active_views: List[TrackRenderInfo] = []
-                for track_id, observation in sorted(
-                    frame_to_tracks.get(frame_index, []),
-                    key=lambda item: item[0],
-                ):
-                    state = states[track_id]
-                    summary = summary_by_id.get(track_id)
-                    result = state.match_result
-                    if result is not None:
-                        status = result.status
-                        message = None
-                    else:
-                        status = summary.status if summary else state.status
-                        message = (
-                            (summary.reason if summary else None)
-                            or state.message
-                        )
-                    collected = (
-                        summary.num_frames if summary else state.collected_frames
-                    )
-                    active_views.append(
-                        TrackRenderInfo(
-                            track_id=track_id,
-                            bbox=observation.bbox,
-                            keypoints=observation.keypoints,
-                            status=status,
-                            match_result=result,
-                            collected_frames=collected,
-                            min_track_frames=settings.min_track_frames,
-                            message=message,
-                        )
-                    )
-
-                annotated = self.renderer.render(
-                    frame,
-                    active_views,
-                    frame_index=frame_index,
-                    total_frames=total_frames,
-                    fps=fps,
-                    metric=self.matcher.metric,
-                    gallery_size=self.matcher.num_identities,
-                )
+                annotated = drawer(frame, frame_to_boxes.get(frame_index, []))
                 writer.write(annotated)
 
                 if display_enabled:
@@ -1166,10 +955,79 @@ class ProbeProcessor:
                     pass
         if frame_index == 0:
             raise RuntimeError(f"Probe video has no readable frames: {probe_path}")
-        logger.info(
-            "Saved annotated probe video: %s (%d frames)", output_path, frame_index
-        )
+        logger.info(log_message, output_path, frame_index)
         return stop_requested
+
+    def _render_final_probe_video(
+        self,
+        probe_path: Path,
+        tracks: Dict[int, Track],
+        selected: Dict[int, List[Dict[str, Any]]],
+        output_path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        frames_limit: int,
+    ) -> bool:
+        settings = self.settings
+
+        def drawer(frame, boxes):
+            return draw_matches(
+                frame,
+                boxes,
+                selected,
+                top_k=settings.top_k,
+                scale_multiplier=settings.annotation_scale,
+                show_keypoints=settings.show_keypoints,
+            )
+
+        return self._render_annotated_video(
+            probe_path,
+            output_path,
+            tracks,
+            selected.keys(),
+            drawer,
+            fps,
+            width,
+            height,
+            frames_limit,
+        )
+
+    def _render_all_persons_probe_video(
+        self,
+        probe_path: Path,
+        tracks: Dict[int, Track],
+        selected: Dict[int, List[Dict[str, Any]]],
+        output_path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        frames_limit: int,
+    ) -> bool:
+        settings = self.settings
+
+        def drawer(frame, boxes):
+            return draw_all_persons(
+                frame,
+                boxes,
+                selected,
+                top_k=settings.top_k,
+                scale_multiplier=settings.annotation_scale,
+                show_keypoints=settings.show_keypoints,
+            )
+
+        return self._render_annotated_video(
+            probe_path,
+            output_path,
+            tracks,
+            tracks.keys(),
+            drawer,
+            fps,
+            width,
+            height,
+            frames_limit,
+            log_message="Saved all-persons annotated probe video: %s (%d frames)",
+        )
 
     def process(
         self,
@@ -1178,6 +1036,7 @@ class ProbeProcessor:
         progress_label: Optional[str] = None,
         top_k_gallery_dir: Optional[str | Path] = None,
         person_index_start: int = 1,
+        ranking_csv: Optional[str | Path] = None,
     ) -> ProbeOutcome:
         start_time = time.time()
         settings = self.settings
@@ -1194,7 +1053,6 @@ class ProbeProcessor:
             person_index_start=person_index_start,
         )
 
-        self.tracker.reset_tracking()
         capture = cv2.VideoCapture(str(probe_path))
         if not capture.isOpened():
             capture.release()
@@ -1207,8 +1065,9 @@ class ProbeProcessor:
         height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         label = progress_label or probe_path.name
+        self.tracker.reset_tracking(frame_rate=fps)
 
-        states: Dict[int, ProbeTrackState] = {}
+        raw_tracks: Dict[int, Track] = {}
         frame_index = 0
         frame_stride = max(1, int(settings.frame_stride))
         log_interval = max(1, total_frames // 10) if total_frames > 0 else 100
@@ -1231,15 +1090,11 @@ class ProbeProcessor:
                     detections = self.tracker.detect_frame(frame, frame_index)
                     collector(frame_index, frame, detections)
                     for track_id, observation in detections:
-                        state = states.get(track_id)
-                        if state is None:
-                            state = ProbeTrackState(
-                                track_id=track_id,
-                                track=Track(track_id=track_id, source=str(probe_path)),
-                            )
-                            states[track_id] = state
-                        state.track.add_observation(observation)
-                        self._update_state(state, frame_index)
+                        track = raw_tracks.get(track_id)
+                        if track is None:
+                            track = Track(track_id=track_id, source=str(probe_path))
+                            raw_tracks[track_id] = track
+                        track.add_observation(observation)
 
                 frame_index += 1
                 if frame_index % log_interval == 0:
@@ -1258,14 +1113,33 @@ class ProbeProcessor:
 
         if frame_index == 0:
             raise RuntimeError(f"Probe video has no readable frames: {probe_path}")
-        logger.info(
-            "[%s] processed %d frames; finalizing %d track(s)",
-            label, frame_index, len(states),
-        )
+        tracks, id_map = refine_tracks(raw_tracks, fps, settings.refine, label=label)
+        collector.apply_id_map(id_map)
+        states = {
+            track_id: ProbeTrackState(track_id=track_id, track=tracks[track_id])
+            for track_id in sorted(tracks)
+        }
+        logger.info("[%s] matching %d track(s) with the gallery", label, len(states))
+        summaries = [self._finalize_state(state) for state in states.values()]
 
-        summaries: List[ProbeTrackSummary] = []
-        for track_id in sorted(states.keys()):
-            summaries.append(self._finalize_state(states[track_id]))
+        ranking = rank_probe_tracks(
+            {
+                track_id: state.distances
+                for track_id, state in states.items()
+                if state.distances is not None
+            },
+            self.matcher.identities,
+        )
+        if not ranking:
+            logger.warning("No probe track was long/clean enough to be ranked.")
+        csv_path = write_ranking_csv(
+            ranking_csv
+            or output_path.with_name(output_path.stem + "_ranking.csv"),
+            ranking,
+        )
+        selected = select_top_k(ranking, settings.top_k, settings.match_threshold)
+        for summary in summaries:
+            summary.matched = summary.track_id in selected
 
         track_status: Dict[int, Dict[str, Any]] = {}
         for summary in summaries:
@@ -1281,8 +1155,8 @@ class ProbeProcessor:
 
         stop_requested = self._render_final_probe_video(
             probe_path,
-            states,
-            summaries,
+            tracks,
+            selected,
             output_path,
             fps,
             width,
@@ -1292,6 +1166,22 @@ class ProbeProcessor:
         if stop_requested:
             logger.info(
                 "Probe rendering stopped early by user; summary includes all processed frames."
+            )
+
+        all_persons_path: Optional[Path] = None
+        if settings.all_persons_video:
+            all_persons_path = output_path.with_name(
+                output_path.stem + "_all_persons" + output_path.suffix
+            )
+            self._render_all_persons_probe_video(
+                probe_path,
+                tracks,
+                selected,
+                all_persons_path,
+                fps,
+                width,
+                height,
+                frames_limit=frame_index,
             )
 
         duration = time.time() - start_time
@@ -1311,6 +1201,9 @@ class ProbeProcessor:
             duration_seconds=duration,
             top_k_gallery_dir=str(top_k_root),
             top_k_persons=top_k_persons,
+            ranking=ranking,
+            ranking_csv=csv_path,
+            all_persons_video_path=all_persons_path,
         )
 
 
@@ -1373,10 +1266,16 @@ def write_summary_json(
             "duration_seconds": round(outcome.duration_seconds, 3),
             "tracks": [track.to_dict() for track in outcome.tracks],
             "top_k_persons": outcome.top_k_persons,
+            "ranking": outcome.ranking,
         },
         "outputs": {
             "annotated_video": str(outcome.video_path),
             "annotated_probe_video": str(outcome.video_path),
+            "annotated_all_persons_probe_video": (
+                str(outcome.all_persons_video_path)
+                if outcome.all_persons_video_path
+                else None
+            ),
             "annotated_gallery_videos": [
                 video["annotated_video"]
                 for video in gallery_result.videos
@@ -1389,6 +1288,7 @@ def write_summary_json(
                 else None
             ),
             "summary_json": str(path),
+            "ranking_csv": str(outcome.ranking_csv) if outcome.ranking_csv else None,
         },
         "settings": settings.to_dict(),
     }
