@@ -9,6 +9,11 @@ __pycache__/
 # checkpoint
 *.pt
 
+# downloaded model weights (YOLOX ONNX, PaddleSeg, SkeletonGait++ checkpoints)
+weights/
+*.onnx
+*.pdparams
+
 # summary
 events.out.tfevents.*
 # cache
@@ -145,3 +150,6 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+*.mp4
+*.jpg
