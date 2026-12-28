@@ -106,6 +106,7 @@ class GalleryTrackView:
     identity_name: Optional[str]
     status: str = "identity"
     message: Optional[str] = None
+    is_target: bool = False
 
 
 # A panel/label row is (text, bgr_color, kind); kind is one of title/section/
@@ -497,19 +498,34 @@ class AnnotationRenderer:
 
     def _gallery_rows(self, view: GalleryTrackView) -> List[Row]:
         if view.identity_id is not None:
-            return [
+            rows: List[Row] = [
                 (
-                    f"GALLERY ID: {view.identity_id}",
+                    (
+                        f"GALLERY ID: {view.identity_id}  [TARGET]"
+                        if view.is_target
+                        else f"GALLERY ID: {view.identity_id}"
+                    ),
                     (255, 255, 255),
                     "title",
                 ),
                 (view.identity_name or "", (245, 245, 245), "normal"),
+            ]
+            if view.is_target:
+                rows.append(
+                    (
+                        "TARGET PERSON (Re-ID)",
+                        (0, 220, 255),
+                        "normal",
+                    )
+                )
+            rows.append(
                 (
                     f"gallery track {view.track_id}",
                     (220, 220, 220),
                     "normal",
-                ),
-            ]
+                )
+            )
+            return rows
         label = STATUS_LABELS.get(view.status, "Not enrolled").upper()
         rows: List[Row] = [
             (f"TRACK ID: {view.track_id}  |  {label}", (255, 255, 255), "title")
@@ -680,7 +696,12 @@ class AnnotationRenderer:
             if view.identity_id is not None:
                 rows.append(
                     (
-                        f"Gallery ID {view.identity_id}: {view.identity_name}",
+                        (
+                            f"Gallery ID {view.identity_id}: {view.identity_name} "
+                            "[TARGET]"
+                            if view.is_target
+                            else f"Gallery ID {view.identity_id}: {view.identity_name}"
+                        ),
                         color,
                         "section",
                     )

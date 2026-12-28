@@ -43,8 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "SkeletonGait++ video-based gait recognition demo: enroll identities from "
             "gallery video(s), track people in a probe video, match each probe track "
-            "against gallery IDs, and save two annotated videos (gallery with "
-            "per-person IDs and probe with matched gallery IDs) plus a summary JSON."
+            "against gallery IDs, and save three annotated videos (gallery, probe, "
+            "and Top-K matched probe) plus a summary JSON."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -62,8 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--person-top-k", "--person_top_k", dest="person_top_k", type=int, default=5,
         help=(
-            "K for the per-person Top-K frame gallery. Each tracked person gets "
-            "its own gallery entry containing only its K highest-ranked frames."
+            "K for the per-person Top-K frame gallery (each tracked person gets "
+            "its own gallery entry with its K highest-ranked frames) and for the "
+            "target's Top-K matched probe video."
         ),
     )
     parser.add_argument(
@@ -79,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Gait model YAML config (SkeletonGaitPP or DeepGaitV2/SkeletonGait). "
             "Default: auto-selected from the checkpoint architecture "
-            "(e.g. skeletongait_GREW.yaml for the GREW SkeletonGait checkpoint, "
+            "(e.g. skeletongait++_GREW.yaml for the GREW SkeletonGait++ checkpoint, "
             "skeletongait++_SUSTech1K.yaml for the SUSTech1K SkeletonGait++ checkpoint)."
         ),
     )
@@ -95,7 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         default=str(REPO_ROOT / "output" / "demo_result.mp4"),
-        help="Annotated probe video output path (or directory).",
+        help=(
+            "Base output video path (or directory). The annotated gallery, probe, "
+            "and Top-K probe videos are derived by appending _gallery, _probe, and "
+            "_probe_topk before the extension."
+        ),
     )
     parser.add_argument(
         "--gallery-output",
@@ -205,11 +210,14 @@ def build_parser() -> argparse.ArgumentParser:
     output_group.add_argument("--show-keypoints", action="store_true", help="Draw COCO-17 skeletons on the annotated video.")
     output_group.add_argument(
         "--all-persons-video", dest="all_persons_video", action="store_true", default=True,
-        help="Also write a probe video annotating every tracked person (<output>_all_persons.mp4).",
+        help=(
+            "Accepted for backward compatibility; the all-persons probe video is "
+            "always written as <output>_probe.mp4."
+        ),
     )
     output_group.add_argument(
         "--no-all-persons-video", dest="all_persons_video", action="store_false",
-        help="Do not write the all-persons annotated probe video.",
+        help="Accepted for backward compatibility (the probe video is always written).",
     )
     output_group.add_argument(
         "--annotation-scale", type=float, default=1.0,
@@ -422,11 +430,16 @@ def run(args: argparse.Namespace) -> int:
         top_k_gallery_dir=top_k_dir,
         person_index_start=len(gallery_result.top_k_persons) + 1,
         ranking_csv=args.csv,
+        target_identity_id=(
+            int(gallery_result.identities[0].identity_id)
+            if gallery_result.identities
+            else None
+        ),
     )
     all_top_k_persons = list(gallery_result.top_k_persons) + list(outcome.top_k_persons)
     top_k_index = write_gallery_index(top_k_dir, all_top_k_persons, settings.person_top_k)
  
-    json_path = resolve_output_json_path(args.json, outcome.video_path)
+    json_path = resolve_output_json_path(args.json, probe_output_path)
     outcome.json_path = json_path
     tracker_info = {
         "detection_model": getattr(tracker, "det_model_path", None),
@@ -486,10 +499,10 @@ def run(args: argparse.Namespace) -> int:
                 "Annotated gallery video saved to: %s", video["annotated_video"]
             )
     logger.info("Annotated probe video saved to: %s", outcome.video_path)
-    if outcome.all_persons_video_path:
+    if outcome.probe_topk_video_path:
         logger.info(
-            "All-persons annotated probe video saved to: %s",
-            outcome.all_persons_video_path,
+            "Top-K matched probe video saved to: %s",
+            outcome.probe_topk_video_path,
         )
     logger.info("Summary JSON saved to: %s", json_path)
     logger.info("Ranking CSV saved to: %s", outcome.ranking_csv)

@@ -101,6 +101,36 @@ def _label(image, text, x, y, color, scale, thickness):
     cv2.putText(image, text, (x + 3, y - base - 3), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
 
 
+def _match_text(match: Dict[str, Any]) -> str:
+    score = (
+        f" score={float(match['score']):.3f}"
+        if "score" in match
+        else ""
+    )
+    return (
+        f"G{int(match['identity_id']):03d} #{int(match['rank'])}"
+        f"{score} d={float(match['distance']):.2f}"
+    )
+
+
+def _legend_title(identity_id: int, top_k: Optional[int]) -> str:
+    if top_k is None:
+        return f"Gallery-{identity_id:03d}:"
+    return f"Gallery-{identity_id:03d} Top-{top_k}:"
+
+
+def _legend_entry(match: Dict[str, Any]) -> str:
+    score = (
+        f" score={float(match['score']):.3f}"
+        if "score" in match
+        else ""
+    )
+    return (
+        f"#{int(match['rank'])} P{int(match['track_id']):03d}"
+        f"{score} ({float(match['distance']):.2f})"
+    )
+
+
 def draw_matches(
     frame: np.ndarray,
     boxes: list,
@@ -120,9 +150,7 @@ def draw_matches(
         color = _COLORS[(matches[0]["identity_id"] - 1) % len(_COLORS)]
         x1, y1, x2, y2 = [int(round(float(v))) for v in bbox]
         cv2.rectangle(image, (x1, y1), (x2, y2), color, thickness + 1)
-        text = " | ".join(
-            f"G{m['identity_id']:03d} #{m['rank']} d={m['distance']:.2f}" for m in matches
-        )
+        text = " | ".join(_match_text(m) for m in matches)
         _label(image, f"P{track_id:03d}  {text}", x1, y1, color, scale, thickness)
         if show_keypoints and keypoints is not None:
             for x, y, conf in keypoints:
@@ -133,13 +161,13 @@ def draw_matches(
     for matches in selected.values():
         for m in matches:
             legend.setdefault(m["identity_id"], []).append(
-                (m["rank"], f"#{m['rank']} P{m['track_id']:03d} ({m['distance']:.2f})")
+                (m["rank"], _legend_entry(m))
             )
     line_height = int(34 * scale) + 8
     for row, identity_id in enumerate(sorted(legend), start=1):
         entries = "  ".join(text for _, text in sorted(legend[identity_id]))
         _label(
-            image, f"Gallery-{identity_id:03d} Top-{top_k}: {entries}", 10,
+            image, f"{_legend_title(identity_id, top_k)} {entries}", 10,
             row * line_height, _COLORS[(identity_id - 1) % len(_COLORS)], scale, thickness,
         )
     return image
@@ -152,7 +180,7 @@ def draw_all_persons(
     frame: np.ndarray,
     boxes: list,
     selected: Dict[int, List[Dict[str, Any]]],
-    top_k: int,
+    top_k: Optional[int],
     scale_multiplier: float = 1.0,
     show_keypoints: bool = False,
 ) -> np.ndarray:
@@ -164,10 +192,7 @@ def draw_all_persons(
         matches = selected.get(track_id) or []
         if matches:
             color = _COLORS[(matches[0]["identity_id"] - 1) % len(_COLORS)]
-            text = " | ".join(
-                f"G{m['identity_id']:03d} #{m['rank']} d={m['distance']:.2f}"
-                for m in matches
-            )
+            text = " | ".join(_match_text(m) for m in matches)
             label = f"P{track_id:03d}  {text}"
         else:
             color = _UNMATCHED_COLOR
@@ -184,13 +209,13 @@ def draw_all_persons(
     for matches in selected.values():
         for m in matches:
             legend.setdefault(m["identity_id"], []).append(
-                (m["rank"], f"#{m['rank']} P{m['track_id']:03d} ({m['distance']:.2f})")
+                (m["rank"], _legend_entry(m))
             )
     line_height = int(34 * scale) + 8
     for row, identity_id in enumerate(sorted(legend), start=1):
         entries = "  ".join(text for _, text in sorted(legend[identity_id]))
         _label(
-            image, f"Gallery-{identity_id:03d} Top-{top_k}: {entries}", 10,
+            image, f"{_legend_title(identity_id, top_k)} {entries}", 10,
             row * line_height, _COLORS[(identity_id - 1) % len(_COLORS)], scale, thickness,
         )
     return image

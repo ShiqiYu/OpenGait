@@ -18,10 +18,11 @@ Given one or more gallery videos and a probe video, the demo:
    merging duplicate/fragmented tracks by embedding distance).
 6. Matches each probe track against the gallery, reporting Top-K identities,
    distances, scores and reliability status.
-7. Saves an annotated **gallery** video (per-person Gallery IDs), an annotated
-   **probe** video (matched Gallery IDs), a **per-person Top-K frame gallery**
-   (each tracked person gets its own entry with only its K best frames), and a
-   JSON summary.
+7. Saves three annotated videos: a **gallery** video (per-person Gallery IDs and
+   the Re-ID target), an all-persons **probe** video, and a **Top-K matched
+   probe** video containing only the target's Top-K probe tracks. It also writes
+   a **per-person Top-K frame gallery** (each tracked person gets its own entry
+   with only its K best frames) and a JSON summary.
 
 OpenGait model, architecture and evaluator code are **not** modified.
 
@@ -60,14 +61,14 @@ checkpoint uses:
 - **SkeletonGait++** (`model_cfg.model: SkeletonGaitPP`): fuses 2 pose-heatmap
   channels + 1 silhouette channel (3-channel input).
 - **SkeletonGait / DeepGaitV2** (`model_cfg.model: DeepGaitV2`): heatmap-only
-  (2-channel input). The GREW checkpoint is this architecture.
+  (2-channel input).
 
 The demo defaults to the GREW checkpoint when it is present, and otherwise
 falls back to the SUSTech1K SkeletonGait++ checkpoint:
 
 | File | Source | Matching config |
 | --- | --- | --- |
-| `weights/SkeletonGaitPP-180000.pt` (default when present; GREW SkeletonGait/DeepGaitV2, 2-channel heatmap-only) | [OpenGait model zoo GREW checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/GREW/DeepGaitV2/SkeletonGait/checkpoints/SkeletonGait-180000.pt) | auto-selected `configs/skeletongait/skeletongait_GREW.yaml` |
+| `weights/SkeletonGaitPP-180000.pt` (default when present; GREW SkeletonGait++, 3-channel heatmap + silhouette) | [OpenGait model zoo GREW SkeletonGait++ checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/GREW/SkeletonGaitPP/SkeletonGaitPP/checkpoints/SkeletonGaitPP-180000.pt) | auto-selected `configs/skeletongait/skeletongait++_GREW.yaml` |
 | `weights/SkeletonGaitPP_30_DA-50000.pt` | [OpenGait model zoo SUSTech1K checkpoint](https://huggingface.co/opengait/OpenGait/resolve/main/SUSTech1K/SkeletonGaitPP/SkeletonGaitPP/checkpoints/SkeletonGaitPP_30_DA-50000.pt) | auto-selected `configs/skeletongait/skeletongait++_SUSTech1K.yaml` |
 | `weights/yolox_tiny.onnx` (default detector) | [YOLOX 0.1.1rc0 release](https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx) | — |
 | `weights/yolo11n-pose.pt` (default pose) | Ultralytics YOLO11n pose release asset | — |
@@ -90,7 +91,7 @@ python scripts/download_demo_assets.py --skip-checkpoint
 `--checkpoint` can point to any local checkpoint path. `--config` is optional:
 when omitted, the demo inspects the checkpoint architecture and auto-selects
 the matching config from `configs/skeletongait/`
-(`SkeletonGaitPP-180000.pt` selects `skeletongait_GREW.yaml`;
+(`SkeletonGaitPP-180000.pt` selects `skeletongait++_GREW.yaml`;
 `SkeletonGaitPP_30_DA-50000.pt` selects `skeletongait++_SUSTech1K.yaml`).
 If auto-selection fails, pass `--config` explicitly with a config that matches
 the checkpoint.
@@ -98,7 +99,7 @@ the checkpoint.
 ## Usage
 
 CPU-only command (uses `weights/SkeletonGaitPP-180000.pt` and auto-selects
-`skeletongait_GREW.yaml` when available; falls back to
+`skeletongait++_GREW.yaml` when available; falls back to
 `SkeletonGaitPP_30_DA-50000.pt` + `skeletongait++_SUSTech1K.yaml`):
 
 ```bash
@@ -133,7 +134,7 @@ python demo.py \
   --gallery path/to/gallery.mp4 \
   --probe path/to/probe.mp4 \
   --top_k 3 \
-  --config configs/skeletongait/skeletongait_GREW.yaml \
+  --config configs/skeletongait/skeletongait++_GREW.yaml \
   --checkpoint weights/SkeletonGaitPP-180000.pt \
   --output output/demo_result.mp4
 ```
@@ -181,20 +182,25 @@ Run `python demo.py --help` for every option.
 
 ### Annotated videos
 
-The demo saves **two** annotated videos:
+The demo saves **three** annotated videos, all derived from `--output`:
 
 - **Gallery video**: shows each gallery track with its assigned
   `Gallery ID N: <name>` and a separate `gallery track <id>` label. Rejected or
-  insufficient tracks are marked as such.
+  insufficient tracks are marked as such. The first enrolled gallery identity is
+  marked as the Re-ID target person.
 - Annotations are resolution-adaptive (font size, box thickness, label cards,
   panel dimensions and spacing scale with the frame's short side) and use
   bold duplex fonts, dark semi-transparent cards with colored accents, and
   collision-avoiding label placement. Use `--annotation-scale` to tune all
   visualization sizes together.
-- **Probe video**: shows each probe track's persistent tracker ID
-  (`probe track <id>`) and, once reliable, the matched
-  `Gallery ID N: <name>` with distance/score. A side panel lists the full
-  **Top-K** candidate list and per-track status.
+- **Probe video** (`<output_stem>_probe.mp4`): shows every detected probe track
+  with its persistent tracker ID and its closest gallery match, distance and
+  score. No Top-K filtering is applied to the boxes or people shown.
+- **Top-K matched probe video** (`<output_stem>_probe_topk.mp4`): shows only the
+  probe tracks ranked in the target gallery identity's Top-K list, using
+  `--person-top-k` as K. Each box displays the matching rank, probe track ID,
+  similarity score and distance; all other people and the background remain
+  visible without annotations.
 
 Labels deliberately distinguish gallery identity IDs from probe tracker IDs.
 The probe video always renders the finalized full-track match (recomputed by
@@ -255,12 +261,14 @@ gallery **identities** are shown per probe track.
 
 ## Outputs
 
-- Annotated probe video at `--output` (default `output/demo_result.mp4`).
-- Annotated gallery video(s): by default saved next to the probe output as
-  `<probe_output_stem>_gallery.mp4` (for example
-  `output/demo_result_gallery.mp4`). Use `--gallery-output` to override the
-  path; with multiple gallery source videos, pass a directory (one annotated
-  video is written per source).
+- Annotated gallery video(s): by default saved next to `--output` as
+  `<output_stem>_gallery<ext>` (for example `output/demo_result_gallery.mp4`).
+  Use `--gallery-output` to override the path; with multiple gallery source
+  videos, pass a directory (one annotated video is written per source).
+- Annotated all-persons probe video at `<output_stem>_probe<ext>` (for example
+  `output/demo_result_probe.mp4`).
+- Top-K matched probe video at `<output_stem>_probe_topk<ext>` (for example
+  `output/demo_result_probe_topk.mp4`).
 - Per-person Top-K frame gallery under `<probe_output_stem>_gallery_topk/`
   (override with `--gallery-top-k-dir`): one folder per tracked person with its
   K best crops, a contact sheet and a manifest, plus a top-level `manifest.json`
@@ -582,7 +590,7 @@ flowchart TD
         P6 --> P7
         P7 -->|Yes| P0
         P7 -->|No| P8["after last frame: _finalize_state() per track<br/>full-track build_sequence() → trim<br/>inference.embed_windows() → match_embedding()"]
-        P8 --> P9["_render_final_probe_video()<br/>AnnotationRenderer.render()<br/>boxes, track IDs, Gallery IDs, Top-K panel<br/>write probe MP4 + finalize per-person Top-K gallery"]
+        P8 --> P9["_render_probe_video_outputs()<br/>all-persons probe + target Top-K probe<br/>write _probe and _probe_topk MP4s<br/>finalize per-person Top-K gallery"]
     end
 
     P9 --> OUT["write_summary_json()<br/>summary JSON next to probe video"]
@@ -602,7 +610,7 @@ demo.py -> cli.run()
   -> GaitMatcher (gallery windows + metric)
   -> probe: track frame-by-frame -> online rolling embed + EMA matching
            -> finalize every track with full-track window embeddings
-           -> render probe video with Top-K panel
+           -> render all-persons _probe and target Top-K _probe_topk videos
            -> per-person Top-K frame gallery (independent per track ID)
   -> write per-person Top-K gallery manifest + summary JSON
 ```
@@ -659,7 +667,7 @@ and frames, so a web/GUI front end can reuse them without the CLI.
 | Option | Default | Notes |
 | --- | --- | --- |
 | `--top_k` | `3` | Top-K gallery **identities** shown per probe track; clamped to gallery size with a warning. |
-| `--person-top-k` | `5` | K for the per-person Top-K **frame** gallery (independent per tracking ID). |
+| `--person-top-k` | `5` | K for the per-person Top-K **frame** gallery and the target's Top-K matched probe video. |
 | `--gallery-top-k-dir` | `<probe_stem>_gallery_topk/` | Output directory for the per-person Top-K frame gallery. |
 | `--config` | auto | Auto-selected from checkpoint architecture; supports `SkeletonGaitPP` and `DeepGaitV2` (SkeletonGait). |
 | `--checkpoint` | `weights/SkeletonGaitPP-180000.pt` if present, else `weights/SkeletonGaitPP_30_DA-50000.pt` | Must match the config architecture. |
@@ -688,8 +696,8 @@ and frames, so a web/GUI front end can reuse them without the CLI.
 | `--display` | off | Show annotated frames (press `q`/Esc). Falls back gracefully in headless environments. |
 | `--show-keypoints` | off | Draw skeletons. |
 | `--annotation-scale` | `1.0` | Multiplier for resolution-adaptive fonts, boxes, labels, and Top-K panel. |
-| `--output` | `output/demo_result.mp4` | Annotated probe video path or directory. |
-| `--gallery-output` | auto (`<probe_stem>_gallery.mp4`) | Annotated gallery video path, or directory for multiple gallery sources. |
+| `--output` | `output/demo_result.mp4` | Base output path; derives `_gallery`, `_probe`, and `_probe_topk` video paths. |
+| `--gallery-output` | auto (`<output_stem>_gallery<ext>`) | Annotated gallery video path, or directory for multiple gallery sources. |
 | `--json` | auto (`<probe_stem>_summary.json`) | Summary JSON path. |
 | `--max-frames` | unset | Limit probe frames for quick testing. |
 

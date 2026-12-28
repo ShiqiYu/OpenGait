@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -27,6 +27,7 @@ from .ranking import (
 )
 from .track_refine import RefineSettings, refine_tracks
 from .utils import (
+    append_output_video_suffix,
     open_video_writer,
     path_stem,
     resize_frame,
@@ -216,6 +217,7 @@ def resolve_gallery_video_paths(
         prefix = ""
     else:
         probe = Path(probe_output or "output/demo_result.mp4").expanduser()
+        probe_suffix = probe.suffix or ".mp4"
         if _is_directory_like(str(probe_output or ""), probe) or not probe.suffix:
             output_dir = (probe if probe.is_absolute() else (Path.cwd() / probe)).resolve()
             probe_stem = None
@@ -227,8 +229,8 @@ def resolve_gallery_video_paths(
             probe_stem = path_stem(probe)
         prefix = f"{probe_stem}_" if (len(sources) > 1 and probe_stem) else ""
         if len(sources) == 1:
-            filename = f"{probe_stem}_gallery.mp4" if probe_stem else (
-                f"{path_stem(sources[0])}_gallery.mp4"
+            filename = f"{probe_stem}_gallery{probe_suffix}" if probe_stem else (
+                f"{path_stem(sources[0])}_gallery{probe_suffix}"
             )
             target = output_dir / filename
             if target.resolve() == sources[0].expanduser().resolve():
@@ -247,7 +249,7 @@ def resolve_gallery_video_paths(
         used_stems[stem] = count
         unique_stem = stem if count == 1 else f"{stem}_{count}"
         if gallery_output is None:
-            filename = f"{prefix}{unique_stem}_gallery.mp4"
+            filename = f"{prefix}{unique_stem}_gallery{probe_suffix}"
         else:
             filename = f"{unique_stem}_gallery.mp4"
         target = output_dir / filename
@@ -255,6 +257,54 @@ def resolve_gallery_video_paths(
             target = output_dir / f"{unique_stem}_gallery_{index}.mp4"
         paths.append(target)
     return paths
+
+
+def derive_probe_video_paths(output_path: Path) -> Tuple[Path, Path]:
+    """Derive the all-persons and Top-K probe video paths from ``--output``."""
+    return (
+        append_output_video_suffix(output_path, "_probe"),
+        append_output_video_suffix(output_path, "_probe_topk"),
+    )
+
+
+def _with_display_scores(
+    selected: Dict[int, List[Dict[str, Any]]],
+    matcher: GaitMatcher,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Copy ranking rows for video labels without mutating ranking outputs."""
+    scored: Dict[int, List[Dict[str, Any]]] = {}
+    for track_id, rows in selected.items():
+        scored[int(track_id)] = [
+            {
+                **row,
+                "score": matcher.score_from_distance(row["distance"]),
+            }
+            for row in rows
+        ]
+    return scored
+
+
+def _best_matches_by_track(
+    ranking: List[Dict[str, Any]],
+    matcher: GaitMatcher,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Return every probe track's closest gallery match for all-persons labels."""
+    best_rows: Dict[int, Dict[str, Any]] = {}
+    for row in ranking:
+        track_id = int(row["track_id"])
+        current = best_rows.get(track_id)
+        if current is None or (
+            float(row["distance"]),
+            int(row["identity_id"]),
+        ) < (
+            float(current["distance"]),
+            int(current["identity_id"]),
+        ):
+            best_rows[track_id] = row
+    return _with_display_scores(
+        {track_id: [row] for track_id, row in best_rows.items()},
+        matcher,
+    )
 
 
 @dataclass
@@ -307,6 +357,7 @@ class GalleryBuilder:
         rejection_reasons: Dict[int, str],
         output_path: Path,
         num_identities: int,
+        target_identity_id: Optional[int] = None,
     ) -> Path:
         frame_to_tracks: Dict[int, List[Tuple[int, Any]]] = {}
         for track_id, track in video_tracks.tracks.items():
@@ -363,6 +414,10 @@ class GalleryBuilder:
                                 identity_id=identity.identity_id,
                                 identity_name=identity.name,
                                 status="identity",
+                                is_target=(
+                                    target_identity_id is not None
+                                    and int(identity.identity_id) == int(target_identity_id)
+                                ),
                             )
                         )
                     else:
@@ -678,6 +733,9 @@ class GalleryBuilder:
                 rejection_reasons,
                 gallery_output_paths[video_index - 1],
                 num_identities=len(identities),
+                target_identity_id=(
+                    int(identities[0].identity_id) if identities else None
+                ),
             )
             video_record["annotated_video"] = str(annotated_path)
 
@@ -792,6 +850,8 @@ class ProbeOutcome:
     ranking: List[Dict[str, Any]] = field(default_factory=list)
     ranking_csv: Optional[Path] = None
     all_persons_video_path: Optional[Path] = None
+    probe_video_path: Optional[Path] = None
+    probe_topk_video_path: Optional[Path] = None
 
 
 class ProbeProcessor:
@@ -875,22 +935,28 @@ class ProbeProcessor:
     def _open_writer(path: Path, fps: float, width: int, height: int):
         return open_video_writer(path, fps, width, height)
 
-    def _render_annotated_video(
+    def _render_video_outputs(
         self,
         probe_path: Path,
-        output_path: Path,
         tracks: Dict[int, Track],
-        track_ids,
-        drawer,
+        specs: List[
+            Tuple[
+                Path,
+                Callable[[np.ndarray, list], np.ndarray],
+                Any,
+                str,
+            ]
+        ],
         fps: float,
         width: int,
         height: int,
         frames_limit: int,
-        log_message: str = "Saved annotated probe video: %s (%d frames)",
     ) -> bool:
-        frame_to_boxes = boxes_by_frame(
-            tracks, track_ids, max_gap=max(1, int(round(fps)))
-        )
+        max_gap = max(1, int(round(fps)))
+        frame_boxes = [
+            boxes_by_frame(tracks, track_ids, max_gap=max_gap)
+            for _, _, track_ids, _ in specs
+        ]
 
         capture = cv2.VideoCapture(str(probe_path))
         if not capture.isOpened():
@@ -906,7 +972,7 @@ class ProbeProcessor:
                 logger.warning("Display unavailable (%s); continuing without display.", exc)
                 display_enabled = False
 
-        writer = None
+        writers: List[Any] = [None] * len(specs)
         frame_index = 0
         stop_requested = False
         try:
@@ -920,17 +986,25 @@ class ProbeProcessor:
                 if frame.ndim == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
                 frame_height, frame_width = frame.shape[:2]
-                if writer is None:
-                    if width <= 0 or height <= 0:
-                        width, height = frame_width, frame_height
-                    writer = self._open_writer(output_path, fps, width, height)
-
-                annotated = drawer(frame, frame_to_boxes.get(frame_index, []))
-                writer.write(annotated)
+                display_frame = None
+                for spec_index, (output_path, drawer, _, _) in enumerate(specs):
+                    if writers[spec_index] is None:
+                        if width <= 0 or height <= 0:
+                            width, height = frame_width, frame_height
+                        writers[spec_index] = self._open_writer(
+                            output_path, fps, width, height
+                        )
+                    annotated = drawer(
+                        frame,
+                        frame_boxes[spec_index].get(frame_index, []),
+                    )
+                    writers[spec_index].write(annotated)
+                    if spec_index == 0:
+                        display_frame = annotated
 
                 if display_enabled:
                     try:
-                        cv2.imshow(window_name, annotated)
+                        cv2.imshow(window_name, display_frame)
                         key = cv2.waitKey(1) & 0xFF
                         if key in (27, ord("q")):
                             logger.info(
@@ -945,8 +1019,9 @@ class ProbeProcessor:
                 frame_index += 1
         finally:
             capture.release()
-            if writer is not None:
-                writer.release()
+            for writer in writers:
+                if writer is not None:
+                    writer.release()
             if display_enabled:
                 try:
                     cv2.destroyWindow(window_name)
@@ -955,8 +1030,32 @@ class ProbeProcessor:
                     pass
         if frame_index == 0:
             raise RuntimeError(f"Probe video has no readable frames: {probe_path}")
-        logger.info(log_message, output_path, frame_index)
+        for output_path, _, _, log_message in specs:
+            logger.info(log_message, output_path, frame_index)
         return stop_requested
+
+    def _render_annotated_video(
+        self,
+        probe_path: Path,
+        output_path: Path,
+        tracks: Dict[int, Track],
+        track_ids,
+        drawer,
+        fps: float,
+        width: int,
+        height: int,
+        frames_limit: int,
+        log_message: str = "Saved annotated probe video: %s (%d frames)",
+    ) -> bool:
+        return self._render_video_outputs(
+            probe_path,
+            tracks,
+            [(output_path, drawer, track_ids, log_message)],
+            fps,
+            width,
+            height,
+            frames_limit,
+        )
 
     def _render_final_probe_video(
         self,
@@ -968,25 +1067,34 @@ class ProbeProcessor:
         width: int,
         height: int,
         frames_limit: int,
+        top_k: Optional[int] = None,
     ) -> bool:
         settings = self.settings
+        effective_top_k = (
+            settings.person_top_k if top_k is None else int(top_k)
+        )
 
         def drawer(frame, boxes):
             return draw_matches(
                 frame,
                 boxes,
                 selected,
-                top_k=settings.top_k,
+                top_k=effective_top_k,
                 scale_multiplier=settings.annotation_scale,
                 show_keypoints=settings.show_keypoints,
             )
 
-        return self._render_annotated_video(
+        return self._render_video_outputs(
             probe_path,
-            output_path,
             tracks,
-            selected.keys(),
-            drawer,
+            [
+                (
+                    output_path,
+                    drawer,
+                    selected.keys(),
+                    "Saved Top-K matched probe video: %s (%d frames)",
+                )
+            ],
             fps,
             width,
             height,
@@ -1011,22 +1119,84 @@ class ProbeProcessor:
                 frame,
                 boxes,
                 selected,
-                top_k=settings.top_k,
+                top_k=None,
                 scale_multiplier=settings.annotation_scale,
                 show_keypoints=settings.show_keypoints,
             )
 
-        return self._render_annotated_video(
+        return self._render_video_outputs(
             probe_path,
-            output_path,
             tracks,
-            tracks.keys(),
-            drawer,
+            [
+                (
+                    output_path,
+                    drawer,
+                    tracks.keys(),
+                    "Saved annotated probe video: %s (%d frames)",
+                )
+            ],
             fps,
             width,
             height,
             frames_limit,
-            log_message="Saved all-persons annotated probe video: %s (%d frames)",
+        )
+
+    def _render_probe_video_outputs(
+        self,
+        probe_path: Path,
+        tracks: Dict[int, Track],
+        all_matches: Dict[int, List[Dict[str, Any]]],
+        topk_selected: Dict[int, List[Dict[str, Any]]],
+        probe_output_path: Path,
+        topk_output_path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        frames_limit: int,
+    ) -> bool:
+        settings = self.settings
+
+        def all_persons_drawer(frame, boxes):
+            return draw_all_persons(
+                frame,
+                boxes,
+                all_matches,
+                top_k=None,
+                scale_multiplier=settings.annotation_scale,
+                show_keypoints=settings.show_keypoints,
+            )
+
+        def topk_drawer(frame, boxes):
+            return draw_matches(
+                frame,
+                boxes,
+                topk_selected,
+                top_k=settings.person_top_k,
+                scale_multiplier=settings.annotation_scale,
+                show_keypoints=settings.show_keypoints,
+            )
+
+        return self._render_video_outputs(
+            probe_path,
+            tracks,
+            [
+                (
+                    probe_output_path,
+                    all_persons_drawer,
+                    tracks.keys(),
+                    "Saved annotated probe video: %s (%d frames)",
+                ),
+                (
+                    topk_output_path,
+                    topk_drawer,
+                    topk_selected.keys(),
+                    "Saved Top-K matched probe video: %s (%d frames)",
+                ),
+            ],
+            fps,
+            width,
+            height,
+            frames_limit,
         )
 
     def process(
@@ -1037,6 +1207,7 @@ class ProbeProcessor:
         top_k_gallery_dir: Optional[str | Path] = None,
         person_index_start: int = 1,
         ranking_csv: Optional[str | Path] = None,
+        target_identity_id: Optional[int] = None,
     ) -> ProbeOutcome:
         start_time = time.time()
         settings = self.settings
@@ -1044,6 +1215,9 @@ class ProbeProcessor:
         if not probe_path.is_file():
             raise FileNotFoundError(f"Probe video not found: {probe_path}")
         output_path = self._resolve_output_video_path(output_video, probe_path)
+        probe_output_path, topk_output_path = derive_probe_video_paths(output_path)
+        if target_identity_id is None and self.matcher.identities:
+            target_identity_id = int(self.matcher.identities[0].identity_id)
         top_k_root = resolve_top_k_gallery_dir(top_k_gallery_dir, output_path)
         collector = VideoTopKGalleryCollector(
             source_path=probe_path,
@@ -1140,6 +1314,21 @@ class ProbeProcessor:
         selected = select_top_k(ranking, settings.top_k, settings.match_threshold)
         for summary in summaries:
             summary.matched = summary.track_id in selected
+        target_rows = [
+            row
+            for row in ranking
+            if target_identity_id is not None
+            and int(row["identity_id"]) == int(target_identity_id)
+        ]
+        topk_selected = _with_display_scores(
+            select_top_k(
+                target_rows,
+                settings.person_top_k,
+                settings.match_threshold,
+            ),
+            self.matcher,
+        )
+        all_matches = _best_matches_by_track(ranking, self.matcher)
 
         track_status: Dict[int, Dict[str, Any]] = {}
         for summary in summaries:
@@ -1153,11 +1342,13 @@ class ProbeProcessor:
             }
         top_k_persons, _ = collector.finalize(track_status)
 
-        stop_requested = self._render_final_probe_video(
+        stop_requested = self._render_probe_video_outputs(
             probe_path,
             tracks,
-            selected,
-            output_path,
+            all_matches,
+            topk_selected,
+            probe_output_path,
+            topk_output_path,
             fps,
             width,
             height,
@@ -1168,29 +1359,13 @@ class ProbeProcessor:
                 "Probe rendering stopped early by user; summary includes all processed frames."
             )
 
-        all_persons_path: Optional[Path] = None
-        if settings.all_persons_video:
-            all_persons_path = output_path.with_name(
-                output_path.stem + "_all_persons" + output_path.suffix
-            )
-            self._render_all_persons_probe_video(
-                probe_path,
-                tracks,
-                selected,
-                all_persons_path,
-                fps,
-                width,
-                height,
-                frames_limit=frame_index,
-            )
-
         duration = time.time() - start_time
         logger.info(
-            "Probe finished in %.1fs | output video: %s",
-            duration, output_path,
+            "Probe finished in %.1fs | probe video: %s | Top-K probe video: %s",
+            duration, probe_output_path, topk_output_path,
         )
         return ProbeOutcome(
-            video_path=output_path,
+            video_path=probe_output_path,
             json_path=None,
             probe_path=probe_path,
             fps=fps,
@@ -1203,7 +1378,9 @@ class ProbeProcessor:
             top_k_persons=top_k_persons,
             ranking=ranking,
             ranking_csv=csv_path,
-            all_persons_video_path=all_persons_path,
+            all_persons_video_path=probe_output_path,
+            probe_video_path=probe_output_path,
+            probe_topk_video_path=topk_output_path,
         )
 
 

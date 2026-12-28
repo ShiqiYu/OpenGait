@@ -459,6 +459,12 @@ def path_stem(path: str | Path) -> str:
     return Path(path).stem or "video"
 
 
+def append_output_video_suffix(path: str | Path, suffix: str) -> Path:
+    """Append ``suffix`` before the extension of an output video path."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}{suffix}{path.suffix}")
+
+
 def safe_slug(value: str | Path, max_length: int = 48) -> str:
     text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._-")
     if not text:

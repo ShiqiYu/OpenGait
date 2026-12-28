@@ -38,12 +38,11 @@ SUSTECH1K_CHECKPOINT_URL = (
     "SkeletonGaitPP_30_DA-50000.pt"
 )
 
-# Official GREW SkeletonGait++ checkpoint linked from docs/1.1.skeleton_model_zoo.md.
-# It is commonly saved locally as ``SkeletonGaitPP-180000.pt``.
+# Official GREW SkeletonGait++ checkpoint.
 GREW_CHECKPOINT_URL = (
     "https://huggingface.co/opengait/OpenGait/resolve/main/"
-    "GREW/DeepGaitV2/SkeletonGait/checkpoints/"
-    "SkeletonGait-180000.pt"
+    "GREW/SkeletonGaitPP/SkeletonGaitPP/checkpoints/"
+    "SkeletonGaitPP-180000.pt"
 )
 
 _SKELETON_GAIT_PP_CLASS = None
