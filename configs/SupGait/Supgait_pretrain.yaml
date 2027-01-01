@@ -1,0 +1,54 @@
+data_cfg:
+  dataset_name: CCPG
+  dataset_root: your_path  # Root of the dataset
+  dataset_partition: ./datasets/CCPG/CCPG.json
+  data_in_use: [True, True]
+  num_workers: 8
+  remove_no_gallery: False
+  test_dataset_name: CCPG
+
+model_cfg:
+  model: Supgait_pretrain
+  pretrained_lvm: ./pretrained_LVMs/dinov2-small  # https://huggingface.co/facebook/dinov2-small
+  image_size: 224  
+  sils_size: 32    
+
+  source_dim: 384
+  total_layer_num: 12
+  group_layer_num: 4  
+  num_sils: 64
+  num_parsing: 64
+
+optimizer_cfg:
+  solver: SGD
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+
+scheduler_cfg:
+  scheduler: MultiStepLR
+  milestones: [4000, 8000]
+  gamma: 0.1
+
+trainer_cfg:
+  find_unused_parameters: true
+  enable_float16: true
+  fix_BN: false
+  log_iter: 100
+  with_test: false  # Stage 1 returns no inference features. Evaluate with Supgait.yaml.
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_iter: 10000
+  save_name: Supgait_pretrain_CCPG
+  sync_BN: true
+  total_iter: 10000
+  sampler:
+    type: TripletSampler
+    batch_size: [8, 4]  # 8 identities, 4 sequences per identity
+    frames_num_fixed: 30
+    sample_type: fixed_unordered
+    batch_shuffle: true
+  transform:
+    - type: BaseParsingCuttingTransform
+      cutting: 16  # Crop 16 columns from each side of the 64 x 64 label maps.
+    - type: BaseRgbTransform
